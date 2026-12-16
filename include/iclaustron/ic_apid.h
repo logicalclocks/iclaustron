@@ -5476,9 +5476,13 @@ int32_t ic_apid_conn_set_scan_input(IC_APID_CONNECTION *conn,
  `program`, as `ic_apid_query_set_program` has a query run it. A plain
  operation and one with a program are of two shapes.
 
+ A shape through a unique index takes a program too, for its reads,
+ updates and deletes.
+
  Errors: `IC_ERROR_BAD_PROGRAM` for a program of another table;
- `IC_ERROR_NOT_SUPPORTED` for a shape through a unique index. The new
- shape is the caller's, freed with `ic_op_shape_free`, as is `shape`.
+ `IC_ERROR_NOT_SUPPORTED` for a shape whose attribute record names
+ blob fields. The new shape is the caller's, freed with
+ `ic_op_shape_free`, as is `shape`.
 
  # Safety
 
@@ -5495,8 +5499,9 @@ int32_t ic_op_shape_with_program(const IC_OP_SHAPE *shape,
  `ic_request_after_row` gives.
 
  Errors: `IC_ERROR_KEY_RECORD` for a record over another table;
- `IC_ERROR_NOT_SUPPORTED` for a shape through a unique index. The new
- shape is the caller's, freed with `ic_op_shape_free`.
+ `IC_ERROR_NOT_SUPPORTED` for a shape whose attribute record names
+ blob fields. The new shape is the caller's, freed with
+ `ic_op_shape_free`.
 
  # Safety
 

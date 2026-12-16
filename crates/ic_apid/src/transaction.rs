@@ -62,8 +62,9 @@
 //!
 //! **A query that runs a program** goes interpreted, flag bit 15, its
 //! column section in five parts (chapter 05 §9.5): on a read, an update
-//! or a delete by primary key, a program that assigns only on an update,
-//! and reads after the program only on an update. Its refusal says 6000
+//! or a delete, by primary key or through a unique index, and on a
+//! write by primary key, a program that assigns only on an update or a
+//! write, and reads after the program only on those. Its refusal says 6000
 //! where the operation aborts on error and 626 where it ignores errors,
 //! so that a missed condition aborts the transaction only where the
 //! abort option says (§9.4).
@@ -1104,10 +1105,12 @@ impl ApidConnection {
       );
     }
     // A program, or reads after one, makes the operation interpreted:
-    // a read, an update, a write or a delete by primary key, assigning
-    // and reading after only on an update or a write. A write's program
-    // runs on a row that is there; on one it inserts, only where the
-    // write asks for that.
+    // a read, an update, a write or a delete, assigning and reading
+    // after only on an update or a write. Through a unique index it
+    // goes as by primary key (chapter 06, 11.18), but for the write,
+    // which is refused below as any write through an index is. A
+    // write's program runs on a row that is there; on one it inserts,
+    // only where the write asks for that.
     let mut reads_after = query.after_record().is_some();
     if query.program().is_some() || reads_after {
       let operation = flags.operation;
@@ -1118,11 +1121,7 @@ impl ApidConnection {
         || operation == key_ops::IC_OP_DELETE
         || update;
       let writes = matches!(query.program(), Some(p) if p.writes());
-      if !runs
-        || query.index().is_some()
-        || takeover.is_some()
-        || ((writes || reads_after) && !update)
-      {
+      if !runs || takeover.is_some() || ((writes || reads_after) && !update) {
         return Err(IcError::new(err::IC_ERROR_NOT_SUPPORTED));
       }
       // A constant the program always assigns is written after it, with

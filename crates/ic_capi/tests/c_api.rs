@@ -2990,6 +2990,289 @@ fn c_api_a_write_runs_its_program_on_an_insert_when_asked() {
   }
 }
 
+// ---- Programs through a unique index ----
+
+/// The table of the test of programs through a unique index, made
+/// afresh: code a hundred times the id and val ten times.
+fn setup_capi_uidx_table() -> Option<()> {
+  mysql(&format!(
+    "CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.capi_uidx;
+     CREATE TABLE {db}.capi_uidx (
+       id INT NOT NULL PRIMARY KEY,
+       code INT NOT NULL, val INT, note INT NOT NULL,
+       UNIQUE KEY capi_uidx_code (code)
+     ) ENGINE=NDB;
+     INSERT INTO {db}.capi_uidx VALUES
+       (1, 100, 10, 0), (2, 200, 20, 0), (3, 300, 30, 0), (4, 400, 40, 0);",
+    db = IC_IT_DB
+  ))?;
+  Some(())
+}
+
+/// Row `id` of `capi_uidx` as MySQL has it: val and note; nothing for
+/// no row.
+fn capi_uidx_row(id: i64) -> Option<String> {
+  mysql(&format!(
+    "SELECT val, note FROM {}.capi_uidx WHERE id = {}",
+    IC_IT_DB, id
+  ))
+}
+
+#[test]
+fn c_api_updates_and_deletes_through_a_unique_index_run_programs() {
+  let global = match connect() {
+    Some(global) => global,
+    None => return,
+  };
+  if setup_capi_uidx_table().is_none() {
+    // SAFETY: the handle connect made.
+    unsafe { ic_apid_global_free(global) };
+    return;
+  }
+  let db = cs(IC_IT_DB);
+  let table_name = cs("capi_uidx");
+  let index_name = cs("capi_uidx_code$unique");
+  // SAFETY: every handle below is used while alive and freed once;
+  // every pointer is to a local or a row the library gave.
+  unsafe {
+    let mut conn: *mut IcApidConnection = std::ptr::null_mut();
+    assert_eq!(ic_apid_global_create_connection(global, &mut conn), 0);
+    let mut table: *mut IcTableDef = std::ptr::null_mut();
+    let ret = ic_apid_conn_table_bind(
+      conn,
+      db.as_ptr(),
+      table_name.as_ptr(),
+      &mut table,
+    );
+    assert_eq!(ret, 0, "bind: {}", message(ret));
+    let mut index: *mut IcIndexDef = std::ptr::null_mut();
+    let ret = ic_apid_conn_index_bind(
+      conn,
+      db.as_ptr(),
+      index_name.as_ptr(),
+      table_name.as_ptr(),
+      &mut index,
+    );
+    assert_eq!(ret, 0, "index bind: {}", message(ret));
+    let code = field(table, "code");
+    let val = field(table, "val");
+    let note = field(table, "note");
+    let mut key_rec: *mut IcRecord = std::ptr::null_mut();
+    assert_eq!(ic_record_create_default(table, &code, 1, &mut key_rec), 0);
+    let mut note_rec: *mut IcRecord = std::ptr::null_mut();
+    assert_eq!(ic_record_create_default(table, &note, 1, &mut note_rec), 0);
+
+    // Unless val >= input 0 refuse with 6001; output 0 = val as it was;
+    // val = val - input 0.
+    let mut builder: *mut IcProgramBuilder = std::ptr::null_mut();
+    assert_eq!(ic_program_builder_create(table, &mut builder), 0);
+    let held = ic_program_column(builder, val);
+    let amount = ic_program_input(builder, 0);
+    let enough = ic_program_compare(builder, IC_CMP_GE, held, amount);
+    assert_eq!(ic_program_refuse_unless(builder, enough, 6001), 0);
+    assert_eq!(ic_program_output(builder, 0, held), 0);
+    let left = ic_program_subtract(builder, held, amount);
+    assert_eq!(ic_program_assign(builder, val, left), 0);
+    let mut take: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_program_builder_finish_no_condition(builder, &mut take);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    ic_program_builder_free(builder);
+
+    // The condition val = input 0.
+    let mut builder: *mut IcProgramBuilder = std::ptr::null_mut();
+    assert_eq!(ic_program_builder_create(table, &mut builder), 0);
+    let held = ic_program_column(builder, val);
+    let read = ic_program_input(builder, 0);
+    let same_val = ic_program_compare(builder, IC_CMP_EQ, held, read);
+    let mut same: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_program_builder_finish(builder, same_val, &mut same);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    ic_program_builder_free(builder);
+
+    let mut query: IcQueryId = 0;
+    assert_eq!(
+      ic_apid_query_create_unique(conn, index, key_rec, note_rec, &mut query),
+      0
+    );
+    let mut write = std::mem::MaybeUninit::<IcWriteKeyArgs>::uninit();
+    ic_write_key_args_init(
+      write.as_mut_ptr(),
+      std::mem::size_of::<IcWriteKeyArgs>(),
+    );
+    let mut write = write.assume_init();
+    write.abort_option = IC_IGNORE_ERROR;
+    let any = IcTransactionHint {
+      kind: IC_HINT_ANY,
+      value: 0,
+    };
+    let mut len: usize = 0;
+    // An update of row 1 takes 3, one of row 2 asks for too much; a
+    // delete of row 3 misses its condition, and one of row 4 meets it.
+    for (program, kind, key, input, said, output, row, after) in [
+      (
+        take,
+        IC_WRITE_KIND_UPDATE,
+        "100",
+        3,
+        0,
+        Some(10),
+        1,
+        Some("7\t5"),
+      ),
+      (
+        take,
+        IC_WRITE_KIND_UPDATE,
+        "200",
+        50,
+        6001,
+        None,
+        2,
+        Some("20\t0"),
+      ),
+      (
+        same,
+        IC_WRITE_KIND_DELETE,
+        "300",
+        31,
+        IC_NDB_ERROR_NO_SUCH_ROW,
+        None,
+        3,
+        Some("30\t0"),
+      ),
+      (same, IC_WRITE_KIND_DELETE, "400", 40, 0, None, 4, None),
+    ] {
+      let what = format!("code {}", key);
+      assert_eq!(ic_apid_query_set_program(conn, query, program), 0);
+      assert_eq!(ic_apid_query_set_input(conn, query, 0, input), 0);
+      let row_key = ic_apid_query_key_row(conn, query, &mut len);
+      put(key_rec, row_key, len, &[(code, key)]);
+      let values = ic_apid_query_attr_row(conn, query, &mut len);
+      put(note_rec, values, len, &[(note, "5")]);
+      write.kind = kind;
+      let mut trans: IcTransId = 0;
+      assert_eq!(
+        ic_apid_conn_start_transaction(conn, any, table, &mut trans),
+        0
+      );
+      let ret = ic_apid_conn_write_key(conn, query, trans, &write);
+      assert_eq!(ret, 0, "{}: define: {}", what, message(ret));
+      assert_eq!(ic_apid_conn_commit_transaction(conn, trans), 0);
+      let state = finish(conn, trans);
+      assert_eq!(state, IC_COMMIT_STATE_COMMITTED, "{}", what);
+      assert_eq!(ic_apid_query_error(conn, query), said, "{}", what);
+      let mut given: i64 = -1;
+      let has = ic_apid_query_output(conn, query, 0, &mut given);
+      assert_eq!(has, output.is_some(), "{}", what);
+      if let Some(output) = output {
+        assert_eq!(given, output, "{}", what);
+      }
+      let mut done: IcQueryId = 0;
+      while ic_apid_conn_get_next_executed_query(conn, &mut done) {}
+      assert_eq!(ic_apid_conn_close_transaction(conn, trans), 0);
+      let seen = capi_uidx_row(row);
+      let seen = seen.as_deref().filter(|text| !text.is_empty());
+      assert_eq!(seen, after, "{}", what);
+    }
+
+    // A write through an index is refused with a program as without.
+    write.kind = IC_WRITE_KIND_WRITE;
+    let mut trans: IcTransId = 0;
+    assert_eq!(
+      ic_apid_conn_start_transaction(conn, any, table, &mut trans),
+      0
+    );
+    assert_eq!(
+      ic_apid_conn_write_key(conn, query, trans, &write),
+      IC_ERROR_NOT_SUPPORTED
+    );
+    assert_eq!(ic_apid_conn_rollback_transaction(conn, trans), 0);
+    finish(conn, trans);
+    assert_eq!(ic_apid_conn_close_transaction(conn, trans), 0);
+
+    // Through an executor: a shape through the index takes a program.
+    let mut options = std::mem::MaybeUninit::<IcExecutorOptions>::uninit();
+    ic_executor_options_init(
+      options.as_mut_ptr(),
+      std::mem::size_of::<IcExecutorOptions>(),
+    );
+    let options = options.assume_init();
+    let mut executor: *mut IcApidExecutor = std::ptr::null_mut();
+    assert_eq!(ic_apid_executor_start(global, &options, &mut executor), 0);
+    let mut submitter: *mut IcApidSubmitter = std::ptr::null_mut();
+    assert_eq!(ic_apid_executor_submitter(executor, &mut submitter), 0);
+    let mut etable: *mut IcTableDef = std::ptr::null_mut();
+    let ret = ic_apid_submitter_table_bind(
+      submitter,
+      db.as_ptr(),
+      table_name.as_ptr(),
+      &mut etable,
+    );
+    assert_eq!(ret, 0, "bind: {}", message(ret));
+    let mut eindex: *mut IcIndexDef = std::ptr::null_mut();
+    let ret = ic_apid_submitter_index_bind(
+      submitter,
+      db.as_ptr(),
+      index_name.as_ptr(),
+      table_name.as_ptr(),
+      &mut eindex,
+    );
+    assert_eq!(ret, 0, "index bind: {}", message(ret));
+    let mut ekey_rec: *mut IcRecord = std::ptr::null_mut();
+    assert_eq!(ic_record_create_default(etable, &code, 1, &mut ekey_rec), 0);
+    let mut enote_rec: *mut IcRecord = std::ptr::null_mut();
+    assert_eq!(
+      ic_record_create_default(etable, &note, 1, &mut enote_rec),
+      0
+    );
+    let mut plain: *mut IcOpShape = std::ptr::null_mut();
+    assert_eq!(
+      ic_op_shape_create_unique(eindex, ekey_rec, enote_rec, &mut plain),
+      0
+    );
+    let mut taking: *mut IcOpShape = std::ptr::null_mut();
+    assert_eq!(ic_op_shape_with_program(plain, take, &mut taking), 0);
+    let mut request: *mut IcRequest = std::ptr::null_mut();
+    assert_eq!(ic_request_create(&mut request), 0);
+    let mut op: u32 = 0;
+    assert_eq!(
+      ic_request_add_write(request, taking, IC_WRITE_KIND_UPDATE, &mut op),
+      0
+    );
+    let row = ic_request_key_row(request, op, &mut len);
+    put(ekey_rec, row, len, &[(code, "100")]);
+    let row = ic_request_attr_row(request, op, &mut len);
+    put(enote_rec, row, len, &[(note, "6")]);
+    assert_eq!(ic_request_set_input(request, op, 0, 2), 0);
+    let ret = ic_apid_submitter_execute(submitter, request);
+    assert_eq!(ret, 0, "update: {}", message(ret));
+    assert_eq!(ic_request_op_error(request, op), 0);
+    let mut given: i64 = -1;
+    assert!(ic_request_output(request, op, 0, &mut given));
+    assert_eq!(given, 7);
+    assert_eq!(capi_uidx_row(1), Some("5\t6".to_string()));
+
+    ic_request_free(request);
+    ic_op_shape_free(taking);
+    ic_op_shape_free(plain);
+    ic_record_free(enote_rec);
+    ic_record_free(ekey_rec);
+    ic_index_def_free(eindex);
+    ic_table_def_free(etable);
+    ic_apid_submitter_free(submitter);
+    ic_apid_executor_free(executor);
+    ic_program_free(same);
+    ic_program_free(take);
+    assert_eq!(ic_apid_query_free(conn, query), 0);
+    ic_record_free(note_rec);
+    ic_record_free(key_rec);
+    ic_index_def_free(index);
+    ic_table_def_free(table);
+    ic_apid_conn_free(conn);
+    ic_apid_global_free(global);
+  }
+}
+
 // ---- AUTO_INCREMENT ----
 
 /// The tables of the AUTO_INCREMENT test, made afresh: one with such a

@@ -18916,3 +18916,465 @@ fn wr_an_executors_write_runs_its_program_on_an_insert_when_asked() {
   assert_eq!(wr_row(80).as_deref(), Some("4,7,1"));
   assert_eq!(wr_row(81).as_deref(), Some("NULL,7,1"));
 }
+
+// ---- Programs through a unique index ----
+
+/// The code [`uidx_take`] refuses with: val is too little, or NULL.
+const IC_IT_UIDX_LITTLE: i32 = 6001;
+
+/// Make and fill the `uidx` table, its unique key `code` a hundred
+/// times its id and val ten times, NULL on row 3.
+fn fill_uidx() -> Option<()> {
+  mysql(&format!(
+    "CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.uidx;
+     CREATE TABLE {db}.uidx (
+       id INT NOT NULL PRIMARY KEY,
+       code INT NOT NULL, val INT, note INT NOT NULL,
+       UNIQUE KEY uidx_code (code)
+     ) ENGINE=NDB;
+     INSERT INTO {db}.uidx VALUES
+       (1, 100, 10, 0), (2, 200, 20, 0), (3, 300, NULL, 0),
+       (4, 400, 40, 0), (5, 500, 50, 0);",
+    db = IC_IT_DB
+  ))?;
+  Some(())
+}
+
+/// Unless val >= input 0 refuse with 6001; output 0 = val as it was;
+/// val = val - input 0.
+fn uidx_take(def: &Arc<TableDef>) -> Arc<Program> {
+  let val = def.field_id("val").expect("val");
+  let mut b = ProgramBuilder::new(def);
+  let held = b.column(val);
+  let amount = b.input(0);
+  let enough = b.compare(Cmp::Ge, held, amount);
+  b.refuse_unless(enough, IC_IT_UIDX_LITTLE as u32);
+  b.output(0, held);
+  let left = b.subtract(held, amount);
+  b.assign(val, left);
+  b.finish(None).expect("the program")
+}
+
+/// The condition val = input 0, and output 0 = val * 2.
+fn uidx_same(def: &Arc<TableDef>) -> Arc<Program> {
+  let val = def.field_id("val").expect("val");
+  let mut b = ProgramBuilder::new(def);
+  let held = b.column(val);
+  let read = b.input(0);
+  let same = b.compare(Cmp::Eq, held, read);
+  let two = b.integer(2);
+  let twice = b.multiply(held, two);
+  b.output(0, twice);
+  b.finish(Some(same)).expect("the program")
+}
+
+/// What a query through the index of `uidx` is run as.
+#[derive(Clone, Copy, Debug)]
+enum UidxOp {
+  Read(ReadKind),
+  Write(WriteKind),
+}
+
+/// Run `qid` as `op` with `option`, as a transaction of its own: how
+/// the transaction ended, and the query's error and the transaction's.
+fn uidx_run(
+  conn: &mut ApidConnection,
+  t: &Table,
+  qid: QueryId,
+  op: UidxOp,
+  option: AbortOption,
+) -> (CommitState, Option<i32>, Option<i32>) {
+  let tid = conn
+    .start_transaction(TransactionHint::Any, Some(&t.def))
+    .expect("a transaction");
+  match op {
+    UidxOp::Read(kind) => {
+      let args = ReadKeyArgs {
+        kind,
+        abort_option: option,
+        ..ReadKeyArgs::default()
+      };
+      conn.read_key(qid, tid, &args).expect("define the read");
+    }
+    UidxOp::Write(kind) => {
+      let args = WriteKeyArgs {
+        kind,
+        abort_option: option,
+        ..WriteKeyArgs::default()
+      };
+      conn.write_key(qid, tid, &args).expect("define the write");
+    }
+  }
+  conn.commit_transaction(tid).expect("commit");
+  let state = finish(conn, tid);
+  let query_error = conn.query(qid).expect("the query").error();
+  let trans_error = conn.transaction(tid).expect("the transaction").error();
+  conn.close_transaction(tid).expect("close");
+  (
+    state,
+    query_error.map(|e| e.code),
+    trans_error.map(|e| e.code),
+  )
+}
+
+/// A column of row `id` of `uidx` as MySQL has it, -1 for a NULL and
+/// -2 for no row.
+fn uidx_of(column: &str, id: i64) -> i64 {
+  count_of(&format!(
+    "SELECT IFNULL((SELECT IFNULL({}, -1) FROM {}.uidx WHERE id = {}), -2)",
+    column, IC_IT_DB, id
+  ))
+}
+
+#[test]
+fn uidx_an_update_through_a_unique_index_runs_its_program() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_uidx().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "uidx");
+  let index = bind_unique_index(&mut conn, "uidx_code", "uidx");
+  let key_rec = record_over(&t, &["code"]);
+  let note_rec = record_over(&t, &["note"]);
+  let val_rec = record_over(&t, &["val"]);
+  let take = uidx_take(&t.def);
+  let same = uidx_same(&t.def);
+  let qid = conn
+    .create_unique_query(&index, &key_rec, &note_rec)
+    .expect("a unique query");
+  let aborts = AbortOption::Default;
+  let ignores = AbortOption::IgnoreError;
+  let update = UidxOp::Write(WriteKind::Update);
+  let set = |conn: &mut ApidConnection, code: &str, input: i64, note: &str| {
+    let query = conn.query_mut(qid).expect("the query");
+    put_into(&t, &key_rec, query.key_row_mut(), "code", code);
+    put_into(&t, &note_rec, query.attr_row_mut(), "note", note);
+    query.set_input(0, input).expect("the input");
+  };
+
+  // The row found through the index passes the check: the program's
+  // assignment and the update's own value are both made, the output is
+  // val as it was, and val is read back as the program left it.
+  {
+    let query = conn.query_mut(qid).expect("the query");
+    query.set_program(Some(&take)).expect("the program");
+    query.set_reads_after(Some(&val_rec)).expect("reads after");
+  }
+  set(&mut conn, "100", 3, "1");
+  let ended = uidx_run(&mut conn, &t, qid, update, aborts);
+  assert_eq!(ended, (CommitState::Committed, None, None));
+  let query = conn.query(qid).expect("the query");
+  assert_eq!(query.output(0), Some(10));
+  assert_eq!(get_from(&t, &val_rec, query.after_row(), "val"), "7");
+  assert_eq!((uidx_of("val", 1), uidx_of("note", 1)), (7, 1));
+
+  // A row that misses the check, too little or NULL: the transaction
+  // rolls back with the check's code where the update aborts on error,
+  // and the update fails alone with it where it ignores errors. The
+  // row is as it was, and there is no output.
+  for (code, id, val) in [("200", 2, 20), ("300", 3, -1)] {
+    set(&mut conn, code, 50, "9");
+    let (state, query_error, trans_error) =
+      uidx_run(&mut conn, &t, qid, update, aborts);
+    assert_eq!(state, CommitState::RolledBack, "row {}", id);
+    assert!(
+      query_error == Some(IC_IT_UIDX_LITTLE)
+        || trans_error == Some(IC_IT_UIDX_LITTLE),
+      "row {}: {:?} {:?}",
+      id,
+      query_error,
+      trans_error
+    );
+    let ended = uidx_run(&mut conn, &t, qid, update, ignores);
+    assert_eq!(
+      ended,
+      (CommitState::Committed, Some(IC_IT_UIDX_LITTLE), None),
+      "row {}",
+      id
+    );
+    assert_eq!(conn.query(qid).expect("the query").output(0), None);
+    assert_eq!((uidx_of("val", id), uidx_of("note", id)), (val, 0));
+  }
+
+  // A key the index does not hold is 626, as without a program.
+  set(&mut conn, "999", 1, "9");
+  let ended = uidx_run(&mut conn, &t, qid, update, ignores);
+  let no_row = key_op::IC_NDB_ERROR_NO_SUCH_ROW as i32;
+  assert_eq!(ended, (CommitState::Committed, Some(no_row), None));
+
+  // A program's condition: 6000 where the update aborts on error, 626
+  // where it ignores errors, and the update made where it holds.
+  {
+    let query = conn.query_mut(qid).expect("the query");
+    query.set_program(Some(&same)).expect("the program");
+    query.set_reads_after(None).expect("no reads after");
+  }
+  set(&mut conn, "400", 41, "9");
+  let (state, query_error, trans_error) =
+    uidx_run(&mut conn, &t, qid, update, aborts);
+  assert_eq!(state, CommitState::RolledBack);
+  assert!(
+    query_error == Some(6000) || trans_error == Some(6000),
+    "{:?} {:?}",
+    query_error,
+    trans_error
+  );
+  let ended = uidx_run(&mut conn, &t, qid, update, ignores);
+  assert_eq!(ended, (CommitState::Committed, Some(no_row), None));
+  assert_eq!(uidx_of("note", 4), 0);
+  set(&mut conn, "400", 40, "4");
+  let ended = uidx_run(&mut conn, &t, qid, update, aborts);
+  assert_eq!(ended, (CommitState::Committed, None, None));
+  assert_eq!(conn.query(qid).expect("the query").output(0), Some(80));
+  assert_eq!(uidx_of("note", 4), 4);
+
+  // A write through an index is refused with a program as without.
+  let tid = conn
+    .start_transaction(TransactionHint::Any, Some(&t.def))
+    .expect("a transaction");
+  for on_insert in [false, true] {
+    let args = WriteKeyArgs {
+      kind: WriteKind::Write,
+      program_on_insert: on_insert,
+      ..WriteKeyArgs::default()
+    };
+    let e = conn.write_key(qid, tid, &args).expect_err("a write");
+    assert_eq!(e.code, err::IC_ERROR_NOT_SUPPORTED);
+  }
+  conn.rollback_transaction(tid).expect("roll back");
+  let _ = finish(&mut conn, tid);
+  conn.close_transaction(tid).expect("close");
+}
+
+#[test]
+fn uidx_a_delete_and_a_read_through_a_unique_index_run_their_program() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_uidx().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "uidx");
+  let index = bind_unique_index(&mut conn, "uidx_code", "uidx");
+  let key_rec = record_over(&t, &["code"]);
+  let same = uidx_same(&t.def);
+  let qid = conn
+    .create_unique_query(&index, &key_rec, &t.rec)
+    .expect("a unique query");
+  let aborts = AbortOption::AbortOnError;
+  let ignores = AbortOption::IgnoreError;
+  let no_row = key_op::IC_NDB_ERROR_NO_SUCH_ROW as i32;
+  conn
+    .query_mut(qid)
+    .expect("the query")
+    .set_program(Some(&same))
+    .expect("the program");
+  let set = |conn: &mut ApidConnection, code: &str, input: i64| {
+    let query = conn.query_mut(qid).expect("the query");
+    put_into(&t, &key_rec, query.key_row_mut(), "code", code);
+    query.set_input(0, input).expect("the input");
+  };
+
+  // A read: the row where the condition holds, with its output, by
+  // each kind of read; refused where it does not.
+  for kind in [
+    ReadKind::Simple,
+    ReadKind::Locked,
+    ReadKind::Exclusive,
+    ReadKind::Committed,
+  ] {
+    set(&mut conn, "200", 20);
+    let ended = uidx_run(&mut conn, &t, qid, UidxOp::Read(kind), ignores);
+    assert_eq!(ended, (CommitState::Committed, None, None), "{:?}", kind);
+    let query = conn.query(qid).expect("the query");
+    assert_eq!(t.get(query.attr_row(), "id"), "2", "{:?}", kind);
+    assert_eq!(query.output(0), Some(40), "{:?}", kind);
+    set(&mut conn, "200", 21);
+    let ended = uidx_run(&mut conn, &t, qid, UidxOp::Read(kind), ignores);
+    assert_eq!(
+      ended,
+      (CommitState::Committed, Some(no_row), None),
+      "{:?}",
+      kind
+    );
+    assert_eq!(conn.query(qid).expect("the query").output(0), None);
+  }
+  set(&mut conn, "200", 21);
+  let read = UidxOp::Read(ReadKind::Locked);
+  let (state, query_error, trans_error) =
+    uidx_run(&mut conn, &t, qid, read, aborts);
+  assert_eq!(state, CommitState::RolledBack);
+  assert!(
+    query_error == Some(6000) || trans_error == Some(6000),
+    "{:?} {:?}",
+    query_error,
+    trans_error
+  );
+
+  // A delete: the row stays where the condition does not hold, and
+  // goes where it does, its output what the program gave before.
+  let delete = UidxOp::Write(WriteKind::Delete);
+  set(&mut conn, "500", 51);
+  let ended = uidx_run(&mut conn, &t, qid, delete, ignores);
+  assert_eq!(ended, (CommitState::Committed, Some(no_row), None));
+  let (state, query_error, trans_error) =
+    uidx_run(&mut conn, &t, qid, delete, aborts);
+  assert_eq!(state, CommitState::RolledBack);
+  assert!(
+    query_error == Some(6000) || trans_error == Some(6000),
+    "{:?} {:?}",
+    query_error,
+    trans_error
+  );
+  assert_eq!(uidx_of("val", 5), 50, "the row is still there");
+  set(&mut conn, "500", 50);
+  let ended = uidx_run(&mut conn, &t, qid, delete, aborts);
+  assert_eq!(ended, (CommitState::Committed, None, None));
+  assert_eq!(conn.query(qid).expect("the query").output(0), Some(100));
+  assert_eq!(uidx_of("val", 5), -2, "the row is gone");
+}
+
+#[test]
+fn uidx_an_executor_runs_programs_through_a_unique_index() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_uidx().is_none() {
+    return;
+  }
+  let executor = executor_with(&cluster, 64, 256);
+  let mut submitter = executor.submitter();
+  let t = bind_through(&submitter, "uidx");
+  let index = submitter
+    .index_bind(IC_IT_DB, "uidx_code$unique", "uidx")
+    .expect("bind the index");
+  let key_rec = record_over(&t, &["code"]);
+  let note_rec = record_over(&t, &["note"]);
+  let val_rec = record_over(&t, &["val"]);
+  let take = uidx_take(&t.def);
+  let same = uidx_same(&t.def);
+  let updates = OpShape::new_unique(&index, &key_rec, &note_rec)
+    .expect("a shape")
+    .with_program(&take)
+    .expect("with the program")
+    .reading_after(&val_rec)
+    .expect("reading after");
+  let deletes = OpShape::new_unique(&index, &key_rec, &note_rec)
+    .expect("a shape")
+    .with_program(&same)
+    .expect("with the program");
+
+  // Three updates and a delete that ignore errors, in one transaction:
+  // rows 1 and 4 pass, row 2 has too little and row 3 a NULL, and the
+  // delete of row 5 finds its val as its input says.
+  let mut request = Request::new();
+  for code in ["100", "200", "300", "400"] {
+    let mut op = KeyOp::write(&updates, WriteKind::Update);
+    op.set_abort_option(AbortOption::IgnoreError);
+    op.set_input(0, 30).expect("the amount");
+    put_into(&t, &key_rec, op.key_row_mut(), "code", code);
+    put_into(&t, &note_rec, op.attr_row_mut(), "note", "7");
+    request.push(op);
+  }
+  let mut op = KeyOp::write(&deletes, WriteKind::Delete);
+  op.set_abort_option(AbortOption::IgnoreError);
+  op.set_input(0, 50).expect("the val");
+  put_into(&t, &key_rec, op.key_row_mut(), "code", "500");
+  request.push(op);
+  submitter.execute(&mut request).expect("run the request");
+  assert_eq!(request.commit_state(), CommitState::Committed);
+  let mut said: Vec<Option<i32>> = Vec::new();
+  let mut gave: Vec<Option<i64>> = Vec::new();
+  for op in request.ops() {
+    said.push(op.error().map(|e| e.code));
+    gave.push(op.output(0));
+  }
+  let little = Some(IC_IT_UIDX_LITTLE);
+  assert_eq!(said, [little, little, little, None, None]);
+  assert_eq!(gave, [None, None, None, Some(40), Some(100)]);
+  let after = request.ops()[3].after_row();
+  assert_eq!(get_from(&t, &val_rec, after, "val"), "10");
+  assert_eq!((uidx_of("val", 4), uidx_of("note", 4)), (10, 7));
+  assert_eq!((uidx_of("val", 1), uidx_of("note", 1)), (10, 0));
+  assert_eq!(uidx_of("val", 5), -2, "the row is gone");
+}
+
+#[test]
+fn uidx_a_program_through_a_unique_index_assigns_an_indexed_column() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_uidx().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "uidx");
+  let index = bind_unique_index(&mut conn, "uidx_code", "uidx");
+  let key_rec = record_over(&t, &["code"]);
+  let note_rec = record_over(&t, &["note"]);
+  let code = t.def.field_id("code").expect("code");
+
+  // code = code + input 0, on the row found by code.
+  let mut b = ProgramBuilder::new(&t.def);
+  let held = b.column(code);
+  let step = b.input(0);
+  let moved = b.add(held, step);
+  b.assign(code, moved);
+  let moves = b.finish(None).expect("the program");
+  let qid = conn
+    .create_unique_query(&index, &key_rec, &note_rec)
+    .expect("a unique query");
+  {
+    let query = conn.query_mut(qid).expect("the query");
+    query.set_program(Some(&moves)).expect("the program");
+    query.set_input(0, 11).expect("the step");
+    put_into(&t, &key_rec, query.key_row_mut(), "code", "100");
+    put_into(&t, &note_rec, query.attr_row_mut(), "note", "1");
+  }
+  let update = UidxOp::Write(WriteKind::Update);
+  let ended = uidx_run(&mut conn, &t, qid, update, AbortOption::Default);
+  assert_eq!(ended, (CommitState::Committed, None, None));
+  assert_eq!((uidx_of("code", 1), uidx_of("note", 1)), (111, 1));
+
+  // The data node keeps the index: the row is found by its new code,
+  // and no longer by the old one.
+  let reader = conn
+    .create_unique_query(&index, &key_rec, &t.rec)
+    .expect("a unique query");
+  let no_row = key_op::IC_NDB_ERROR_NO_SUCH_ROW as i32;
+  for (find, error) in [("111", None), ("100", Some(no_row))] {
+    let query = conn.query_mut(reader).expect("the query");
+    put_into(&t, &key_rec, query.key_row_mut(), "code", find);
+    let read = UidxOp::Read(ReadKind::Locked);
+    let ended = uidx_run(&mut conn, &t, reader, read, AbortOption::IgnoreError);
+    assert_eq!(ended, (CommitState::Committed, error, None), "{}", find);
+  }
+
+  // A code another row has is refused as any update to one is, with
+  // 893, and the row keeps its code.
+  {
+    let query = conn.query_mut(qid).expect("the query");
+    query.set_input(0, 89).expect("the step");
+    put_into(&t, &key_rec, query.key_row_mut(), "code", "111");
+    put_into(&t, &note_rec, query.attr_row_mut(), "note", "2");
+  }
+  let (state, query_error, trans_error) =
+    uidx_run(&mut conn, &t, qid, update, AbortOption::Default);
+  assert_eq!(state, CommitState::RolledBack);
+  assert!(
+    query_error == Some(893) || trans_error == Some(893),
+    "{:?} {:?}",
+    query_error,
+    trans_error
+  );
+  assert_eq!((uidx_of("code", 1), uidx_of("note", 1)), (111, 1));
+}

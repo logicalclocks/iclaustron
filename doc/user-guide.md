@@ -687,9 +687,18 @@ value that changes between operations belongs in an input.
   reader (`ScanReader::set_input`, `ic_scan_reader_set_input`).
 - A program goes on key reads, updates, writes and deletes and on
   scans, and one that assigns only on an update or a write. A program
-  on an insert, through a unique index, or on a scanned row taken over
-  is refused when the operation is defined (`IC_ERROR_NOT_SUPPORTED`,
-  7127).
+  on an insert or on a scanned row taken over is refused when the
+  operation is defined (`IC_ERROR_NOT_SUPPORTED`, 7127).
+- A read, an update and a delete through a unique index take a
+  program as those by primary key do, set on a query made with
+  `create_unique_query` or a shape made with `OpShape::new_unique`
+  (`ic_apid_query_create_unique`, `ic_op_shape_create_unique`): the row
+  is found through the index and the program runs on it, with its
+  checks, its outputs and an update's reads after. A key the index
+  does not hold is 626, as without a program. A program may assign an
+  indexed column, which the update's own values may not: the data node
+  keeps the index, and a value another row has fails with 893. A
+  write through an index is refused with a program as without.
 
 **When the condition does not hold**, a scan passes the row over. A key
 operation is refused: with 6000 where it aborts on error, which rolls
@@ -753,9 +762,9 @@ where it ignores errors the operation fails alone with it. A row that
 is not there is still 626. The library knows nothing of what a code
 means: every one is a user error, permanent. A code outside the range
 fails the finish (`IC_ERROR_BAD_PROGRAM`); 6000 is the library's, for
-the program's condition. Checks are for reads, updates and deletes by
-primary key, as every program on a key operation is: a scan would end
-on such a code, so it refuses a program that has them
+the program's condition. Checks are for key operations, reads, updates
+and deletes by primary key or through a unique index: a scan would
+end on such a code, so it refuses a program that has them
 (`IC_ERROR_NOT_SUPPORTED`).
 
 Where the transaction rolls back, every operation of it still waiting
@@ -1776,11 +1785,9 @@ transaction that goes to a cluster with no started node fails with
 
 ## 13. What is not done yet
 
-- Programs are the basic set: comparisons, IS NULL, AND, OR and NOT,
-  adding and subtracting integers, and assignments with a condition of
-  their own, with at most eight registers at once (section 6); none on
-  inserts or writes, through a unique index, or on a row a scan hands
-  over.
+- Programs (section 6) have at most eight registers at once, and no
+  subroutines; none runs on an insert, on a write through a unique
+  index, on a row with blob values, or on a row a scan hands over.
 - Inserts do not fill an AUTO_INCREMENT column by themselves: the
   application asks for the value (section 7).
 - Rows a scan has locked are taken over on a connection only, not

@@ -16,6 +16,8 @@
 //!    inserts, with `inserts()` and `program_on_insert`.
 //! 6. Instructions: a loop, a column compared where it lies, and a
 //!    column read into the program's memory.
+//! 7. Through a unique index: an update and a delete of the row found
+//!    by its unique key, each with a program.
 //!
 //! Each exercise is a function of its own, and `run` calls them in
 //! order; comment out the ones you are not working on. It works on
@@ -54,9 +56,13 @@ use ic_examples::get_varchar;
 use ic_examples::put_u32;
 use ic_examples::put_varchar;
 use ic_examples::Values;
+use ic_examples::EX_DB;
+use ic_examples::EX_INDEX;
+use ic_examples::EX_TABLE;
 use ic_examples::T1;
 use ic_port::err;
 use ic_port::IcError;
+use ic_signals::interp::IC_REFUSE_CONDITION;
 use ic_signals::key_ops;
 
 /// This example's rows: ids from here up, code the same as id.
@@ -101,6 +107,8 @@ enum Op {
   Read,
   /// An update of the row, which must be there.
   Update,
+  /// A delete of the row, which must be there.
+  Delete,
   /// A write: an update of the row if it is there, else an insert.
   /// `on_insert` runs the program on an inserted row too.
   Write { on_insert: bool },
@@ -170,6 +178,13 @@ fn run_query(
     Op::Update => {
       let args = WriteKeyArgs {
         kind: WriteKind::Update,
+        ..WriteKeyArgs::default()
+      };
+      conn.write_key(query, trans, &args)?;
+    }
+    Op::Delete => {
+      let args = WriteKeyArgs {
+        kind: WriteKind::Delete,
         ..WriteKeyArgs::default()
       };
       conn.write_key(query, trans, &args)?;
@@ -684,6 +699,91 @@ fn instructions(
   conn.free_query(query)
 }
 
+/// Exercise 7. Through a unique index.
+///
+/// A read, an update and a delete through a unique index take a
+/// program as those by primary key do: the row is found by its unique
+/// key, here code, and the program runs on it. A write through an
+/// index takes none, with a program or without.
+fn through_a_unique_index(
+  conn: &mut ApidConnection,
+  t1: &T1,
+  name_rec: &Record,
+  val_rec: &Record,
+) -> Result<(), IcError> {
+  println!("7. Through a unique index");
+  // A MySQL server names the hash index of UNIQUE KEY t1_code
+  // t1_code$unique. The key row of a query through it holds code.
+  let index = conn.index_bind(EX_DB, EX_INDEX, EX_TABLE)?;
+  let code_rec = t1.record_over(&[t1.code])?;
+
+  // val = val - input 0, refused with 6002 if val is below input 0;
+  // output 0 is val as it was.
+  let mut b = ProgramBuilder::new(&t1.table);
+  let val = b.column(t1.val);
+  let amount = b.input(0);
+  let short = b.compare(Cmp::Lt, val, amount);
+  b.refuse_if(short, EX_TOO_LITTLE);
+  b.output(0, val);
+  let left = b.subtract(val, amount);
+  b.assign(t1.val, left);
+  let take = b.finish(None)?;
+
+  // The condition val = input 0.
+  let mut b = ProgramBuilder::new(&t1.table);
+  let val = b.column(t1.val);
+  let read = b.input(0);
+  let same = b.compare(Cmp::Eq, val, read);
+  let unchanged = b.finish(Some(same))?;
+
+  // An update of the row whose code is 405, which has val 50: its name
+  // from the attribute row, its val from the program, read back after.
+  let query = conn.create_unique_query(&index, &code_rec, name_rec)?;
+  let q = query_of(conn, query)?;
+  q.set_program(Some(&take))?;
+  q.set_reads_after(Some(val_rec))?;
+  put_u32(&code_rec, q.key_row_mut(), t1.code, EX_FIRST + 5)?;
+  put_varchar(name_rec, q.attr_row_mut(), t1.name, Some("taken"))?;
+  for (amount, expected) in [(500, Some(EX_TOO_LITTLE)), (8, None)] {
+    query_of(conn, query)?.set_input(0, amount)?;
+    let ended = run_query(conn, t1, query, Op::Update)?;
+    println!("   by code 405, take {}: {:?}", amount, ended);
+    check(ended == expected, "6002, then committed")?;
+  }
+  let (was, after) = match conn.query(query) {
+    Some(done) => (done.output(0), get_i32(val_rec, done.after_row(), t1.val)),
+    None => (None, None),
+  };
+  println!("   val was {:?}, and is {:?}", was, after);
+  check(was == Some(50) && after == Some(42), "50 before, 42 after")?;
+  let (val, name) = val_and_name(conn, t1, EX_FIRST + 5)?;
+  check(
+    val == Some(42) && name.as_deref() == Some("taken"),
+    "the row has both the program's val and the update's name",
+  )?;
+
+  // A delete of the row whose code is 420, exercise 5's, only while its
+  // val is still what was read: 15. A missed condition is 6000 where
+  // the operation aborts on error, as a delete does unless told not to.
+  let q = query_of(conn, query)?;
+  q.set_program(Some(&unchanged))?;
+  q.set_reads_after(None)?;
+  put_u32(&code_rec, q.key_row_mut(), t1.code, EX_COUNTER)?;
+  let missed = Some(u32::from(IC_REFUSE_CONDITION));
+  for (read, expected) in [(14, missed), (15, None)] {
+    query_of(conn, query)?.set_input(0, read)?;
+    let ended = run_query(conn, t1, query, Op::Delete)?;
+    println!("   by code 420, delete if val is {}: {:?}", read, ended);
+    check(ended == expected, "6000, then committed")?;
+  }
+  let mut key = t1.row();
+  put_u32(&t1.rec, &mut key, t1.id, EX_COUNTER)?;
+  let mut row = t1.row();
+  let found = key_op::read_committed(conn, &t1.rec, &key, &t1.rec, &mut row)?;
+  check(!found, "row 420 is gone")?;
+  conn.free_query(query)
+}
+
 fn run(args: &[String]) -> Result<(), IcError> {
   let (_global, mut conn) = connect(args, "ex_programs")?;
   let t1 = T1::bind(&mut conn)?;
@@ -692,13 +792,15 @@ fn run(args: &[String]) -> Result<(), IcError> {
   let name_rec = t1.record_over(&[t1.name])?;
   let val_rec = t1.record_over(&[t1.val])?;
 
-  // Exercises 3 and 4 count on what 1 left in rows 402 and 409.
+  // Exercises 3 and 4 count on what 1 left in rows 402 and 409, and 7
+  // on the row 5 left.
   checks(&mut conn, &t1, &id_rec, &name_rec)?;
   values_and_outputs(&mut conn, &t1, &id_rec)?;
   patterns(&mut conn, &t1)?;
   scan_outputs_and_stop(&mut conn, &t1)?;
   program_on_a_write(&mut conn, &t1, &id_rec, &val_rec)?;
-  instructions(&mut conn, &t1, &id_rec, &name_rec)
+  instructions(&mut conn, &t1, &id_rec, &name_rec)?;
+  through_a_unique_index(&mut conn, &t1, &name_rec, &val_rec)
 }
 
 fn main() {

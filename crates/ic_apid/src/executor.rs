@@ -221,15 +221,15 @@ impl OpShape {
   /// A shape of the same records whose operations run `program`, which
   /// must be for its table (`IC_ERROR_BAD_PROGRAM`). Which operations
   /// may run it is checked as each is defined: reads, updates and
-  /// deletes, and only updates one that assigns. A program goes by
-  /// primary key only: a unique shape refuses it, and so does one whose
-  /// attribute record names blob fields, as a BLOB query runs none
+  /// deletes, and only updates one that assigns. A unique shape takes
+  /// one as any other does; a shape whose attribute record names blob
+  /// fields is refused, as a BLOB query runs none
   /// (`IC_ERROR_NOT_SUPPORTED`).
   pub fn with_program(
     &self,
     program: &Arc<Program>,
   ) -> Result<Arc<OpShape>, IcError> {
-    if self.index.is_some() || self.attr_rec.has_blob_fields() {
+    if self.attr_rec.has_blob_fields() {
       return Err(IcError::new(err::IC_ERROR_NOT_SUPPORTED));
     }
     program::check_program(program, &self.table, true, false)?;
@@ -241,14 +241,13 @@ impl OpShape {
   /// A shape of the same records whose updates read the columns of
   /// `after_rec` after their program, into each operation's
   /// [`KeyOp::after_row`]. The record must be over the shape's table
-  /// (`IC_ERROR_KEY_RECORD`); a unique shape refuses it, and so does
-  /// one whose attribute record names blob fields
-  /// (`IC_ERROR_NOT_SUPPORTED`).
+  /// (`IC_ERROR_KEY_RECORD`); a shape whose attribute record names
+  /// blob fields is refused (`IC_ERROR_NOT_SUPPORTED`).
   pub fn reading_after(
     &self,
     after_rec: &Record,
   ) -> Result<Arc<OpShape>, IcError> {
-    if self.index.is_some() || self.attr_rec.has_blob_fields() {
+    if self.attr_rec.has_blob_fields() {
       return Err(IcError::new(err::IC_ERROR_NOT_SUPPORTED));
     }
     if !query::over_table(after_rec, &self.table) {

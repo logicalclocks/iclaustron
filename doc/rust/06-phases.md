@@ -2718,8 +2718,8 @@ operation that ran it, a key operation or each row of a scan.
   an update and of a scan through the header.
 - Not in it: choosing which outputs an operation reads, which the
   reference's application does by naming the pseudo columns; ours
-  reads all the program writes. Outputs on an operation through a
-  unique index or a takeover, which run no program.
+  reads all the program writes. Outputs on a takeover, which runs no
+  program (through a unique index since 11.18).
 
 ### 11.17 Programs on a write (2026-12-04)
 
@@ -2764,10 +2764,38 @@ row it inserts. A plain insert takes no program there either.
   `refuse_unless` takes it on not true; `ic_program_refuse_if` in C.
   A row whose condition is unknown passes it, seen on a NULL column
   on the cluster.
-- Not in it: a program on a write through a unique index or of a row
-  with blob values, which run no program; the instructions that work
-  in memory on a new row's columns, which are mostly NULL there and
-  were left untested.
+- Not in it: a program on a write through a unique index, which the
+  reference refuses too, or of a row with blob values, which runs no
+  program; the instructions that work in memory on a new row's
+  columns, which are mostly NULL there and were left untested.
+
+### 11.18 Programs through a unique index (2026-12-16)
+
+The reference's interpreted update and delete through a unique index,
+and with its record interface a read: ours refused every program on a
+unique query, since 9.1, "for later".
+
+- Decided with the author (2026-12-16): as the reference has it, an
+  update and a delete; a read with them, which its record interface
+  takes; a write stays refused, which it refuses.
+- As built: the refusal is taken out of the definition of an operation
+  and out of `OpShape::with_program` and `reading_after`; nothing else
+  changed, since the request through an index already took the
+  interpreted section a key request has, and the coordinator passes
+  the flags word and the section on to the operation on the table
+  (chapter 05 §6.8). Reads after an update go with it, with a program
+  or without.
+- A program that assigns an indexed column is taken, where an update's
+  own value for one is refused (6.5, Q12): the data node makes the
+  assignment and keeps the index, seen live.
+- Tests. Integration, `uidx_`: an update through an index with checks,
+  an output and reads after, under both abort options, a NULL, a key
+  not there, a condition, and a write refused; a read of each kind and
+  a delete with a condition and an output; an executor's request of
+  updates and a delete; a program that moves the row in the index, and
+  893 for a value taken. The C API has a test of an update and a
+  delete on a connection and an update through an executor.
+- Not in it: a write through an index; a row with blob values.
 
 ## Phase 12 — BLOB, TEXT and JSON (about 7 weeks)
 

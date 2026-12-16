@@ -14,6 +14,8 @@
  *    inserts, with ic_program_inserts and program_on_insert.
  * 6. Instructions: a loop, a column compared where it lies, and a
  *    column read into the program's memory.
+ * 7. Through a unique index: an update and a delete of the row found
+ *    by its unique key, each with a program.
  *
  * Each exercise is a function of its own, and main calls them in order.
  * It works on ic_ex.t1 (examples/setup.sql), on rows 400 to 409 and
@@ -57,6 +59,7 @@
 enum op {
   OP_READ,           /* a read by primary key into the attribute row */
   OP_UPDATE,         /* an update of the row, which must be there */
+  OP_DELETE,         /* a delete of the row, which must be there */
   OP_WRITE,          /* an update of the row if it is there, else an insert */
   OP_WRITE_ON_INSERT /* a write whose program runs on an inserted row too */
 };
@@ -152,8 +155,9 @@ static int32_t run_query(const struct ex *x, IC_QUERY_ID query, enum op op)
     EX_CHECK(ic_apid_conn_read_key(x->conn, query, trans, &read_args));
   } else {
     ic_write_key_args_init(&write_args, sizeof write_args);
-    write_args.kind =
-        op == OP_UPDATE ? IC_WRITE_KIND_UPDATE : IC_WRITE_KIND_WRITE;
+    write_args.kind = op == OP_UPDATE   ? IC_WRITE_KIND_UPDATE
+                      : op == OP_DELETE ? IC_WRITE_KIND_DELETE
+                                        : IC_WRITE_KIND_WRITE;
     write_args.program_on_insert = op == OP_WRITE_ON_INSERT;
     EX_CHECK(ic_apid_conn_write_key(x->conn, query, trans, &write_args));
   }
@@ -721,6 +725,115 @@ static void instructions(const struct ex *x)
   ic_program_free(program);
 }
 
+/* Exercise 7. Through a unique index.
+ *
+ * A read, an update and a delete through a unique index take a program
+ * as those by primary key do: the row is found by its unique key, here
+ * code, and the program runs on it. A write through an index takes
+ * none, with a program or without. */
+static void through_a_unique_index(const struct ex *x)
+{
+  static const struct {
+    int64_t input;
+    int32_t expected;
+  } takes[2] = {{500, EX_TOO_LITTLE}, {8, 0}},
+    deletes[2] = {{14, IC_NDB_ERROR_CONDITION}, {15, 0}};
+  IC_INDEX_DEF *index;
+  IC_RECORD *code_rec;
+  IC_PROGRAM_BUILDER *b;
+  IC_PROGRAM *take, *unchanged;
+  IC_PROGRAM_VALUE val, amount;
+  IC_QUERY_ID query;
+  struct t1_row row, key;
+  size_t len;
+  int64_t was;
+  int32_t ended;
+  uint32_t n;
+  bool found;
+
+  printf("7. Through a unique index\n");
+  /* A MySQL server names the hash index of UNIQUE KEY t1_code
+   * t1_code$unique. The key row of a query through it holds code. */
+  EX_CHECK(ic_apid_conn_index_bind(x->conn, EX_DB, EX_INDEX, EX_TABLE,
+                                   &index));
+  code_rec = ex_code_record(x->table);
+
+  /* val = val - input 0, refused with 6002 if val is below input 0;
+   * output 0 is val as it was. */
+  EX_CHECK(ic_program_builder_create(x->table, &b));
+  val = ic_program_column(b, x->val);
+  amount = ic_program_input(b, 0);
+  EX_CHECK(ic_program_refuse_if(
+      b, ic_program_compare(b, IC_CMP_LT, val, amount), EX_TOO_LITTLE));
+  EX_CHECK(ic_program_output(b, 0, val));
+  EX_CHECK(ic_program_assign(b, x->val,
+                             ic_program_subtract(b, val, amount)));
+  EX_CHECK(ic_program_builder_finish_no_condition(b, &take));
+  ic_program_builder_free(b);
+
+  /* The condition val = input 0. */
+  EX_CHECK(ic_program_builder_create(x->table, &b));
+  EX_CHECK(ic_program_builder_finish(
+      b,
+      ic_program_compare(b, IC_CMP_EQ, ic_program_column(b, x->val),
+                         ic_program_input(b, 0)),
+      &unchanged));
+  ic_program_builder_free(b);
+
+  /* An update of the row whose code is 405, which has val 50: its name
+   * from the attribute row, its val from the program, read back
+   * after. */
+  EX_CHECK(ic_apid_query_create_unique(x->conn, index, code_rec, x->name_rec,
+                                       &query));
+  EX_CHECK(ic_apid_query_set_program(x->conn, query, take));
+  EX_CHECK(ic_apid_query_set_reads_after(x->conn, query, x->val_rec));
+  ex_fill(&row, 0, 0, EX_FIRST + 5, "taken");
+  put_rows(x, query, &row);
+  for (n = 0; n < 2; n++) {
+    EX_CHECK(ic_apid_query_set_input(x->conn, query, 0, takes[n].input));
+    ended = run_query(x, query, OP_UPDATE);
+    printf("   by code 405, take %d: %d\n", (int)takes[n].input, (int)ended);
+    ex_check(ended == takes[n].expected, "6002, then committed");
+  }
+  ex_check(ic_apid_query_output(x->conn, query, 0, &was) && was == 50,
+           "val was 50");
+  memcpy(&row, ic_apid_query_after_row(x->conn, query, &len), sizeof row);
+  ex_check(!(row.null_bits & EX_VAL_NULL) && row.val == 42, "and is 42");
+  printf("   val was %lld, and is %d\n", (long long)was, (int)row.val);
+  row = read_row(x, EX_FIRST + 5);
+  ex_check(!(row.null_bits & EX_VAL_NULL) && row.val == 42 &&
+               name_is(&row, "taken"),
+           "the row has both the program's val and the update's name");
+
+  /* A delete of the row whose code is 420, exercise 5's, only while its
+   * val is still what was read: 15. A missed condition is 6000 where
+   * the operation aborts on error, as a delete does unless told not
+   * to. */
+  EX_CHECK(ic_apid_query_set_program(x->conn, query, unchanged));
+  EX_CHECK(ic_apid_query_set_reads_after(x->conn, query, NULL));
+  ex_fill(&row, 0, 0, EX_COUNTER, NULL);
+  put_rows(x, query, &row);
+  for (n = 0; n < 2; n++) {
+    EX_CHECK(ic_apid_query_set_input(x->conn, query, 0, deletes[n].input));
+    ended = run_query(x, query, OP_DELETE);
+    printf("   by code 420, delete if val is %d: %d\n",
+           (int)deletes[n].input, (int)ended);
+    ex_check(ended == deletes[n].expected, "6000, then committed");
+  }
+  ex_fill(&key, EX_COUNTER, 0, 0, NULL);
+  EX_CHECK(ic_apid_conn_read_committed(x->conn, x->rec,
+                                       (const uint8_t *)&key, sizeof key,
+                                       x->rec, (uint8_t *)&row, sizeof row,
+                                       &found));
+  ex_check(!found, "row 420 is gone");
+
+  EX_CHECK(ic_apid_query_free(x->conn, query));
+  ic_program_free(take);
+  ic_program_free(unchanged);
+  ic_record_free(code_rec);
+  ic_index_def_free(index);
+}
+
 int main(int argc, char **argv)
 {
   struct ex x;
@@ -738,13 +851,15 @@ int main(int argc, char **argv)
   x.val_rec = ex_one_field_record(x.table, "val");
   write_rows(&x);
 
-  /* Exercises 3 and 4 count on what 1 left in rows 402 and 409. */
+  /* Exercises 3 and 4 count on what 1 left in rows 402 and 409, and 7
+   * on the row 5 left. */
   checks(&x);
   values_and_outputs(&x);
   patterns(&x);
   scan_outputs_and_stop(&x);
   program_on_a_write(&x);
   instructions(&x);
+  through_a_unique_index(&x);
 
   ic_record_free(x.val_rec);
   ic_record_free(x.name_rec);

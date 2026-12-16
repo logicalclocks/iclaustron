@@ -16,7 +16,7 @@ instance:
 | `scan_update` | rows locked by an exclusive scan on a transaction and updated through it, as `UPDATE ... WHERE` does, with one commit |
 | `scan_executor` | four threads with no connection of their own, each reading a range in order through a reader of an executor's scan |
 | `conditional_update` | programs run in the data nodes: an update only while val is what was read, a counter read back after its update, a scan's filter, an update whose checks refuse with codes of its own |
-| `programs` | a tour of what a program run in the data nodes can do, an exercise each: checks with codes of its own and how `refuse_if` and `refuse_unless` differ for a NULL, arithmetic and bitwise values given back as outputs, LIKE as a scan's filter, a scan's outputs and its fragments stopped early, a counter on a write that inserts, and instructions with a loop, a column compared and one read into memory |
+| `programs` | a tour of what a program run in the data nodes can do, an exercise each: checks with codes of its own and how `refuse_if` and `refuse_unless` differ for a NULL, arithmetic and bitwise values given back as outputs, LIKE as a scan's filter, a scan's outputs and its fragments stopped early, a counter on a write that inserts, instructions with a loop, a column compared and one read into memory, and an update and a delete through a unique index |
 | `auto_increment` | AUTO_INCREMENT values asked for and put in the row: one at a time, a block, an id of the program's own; a table without a primary key, its hidden key, a scan and deletes by it |
 | `blobs` | a TEXT and a LONGBLOB written, read and deleted: synchronously with a holder of the values, on a connection by primary key and through the unique index, and through an executor |
 

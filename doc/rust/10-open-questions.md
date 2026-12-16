@@ -119,6 +119,12 @@
 | A check that refuses where its condition is true (was Q20) | `refuse_if(cond, code)` beside `refuse_unless`, and `ic_program_refuse_if` in C: a row whose condition is unknown, from a NULL, passes it |
 | A program that can run past what the data node runs on a row (was Q21) | left to the data node, as built: the finish limits a program's words and terms, not what runs, and the operation fails with 886. With loops no count of the longest path can be made, and a count without them refuses programs whose rows never take it |
 
+## Decided (2026-12-16)
+
+| Topic | Decision |
+|---|---|
+| Programs through a unique index | a read, an update and a delete through a unique index take a program and reads after, as the reference's do (chapter 06, 11.18); a write through an index stays refused, as the reference refuses it. A program may assign an indexed column, which the data node keeps in the index; an update's own value for one stays refused (Q12) |
+
 ## Still open
 
 The recommendation is the default and the plan proceeds on it unless

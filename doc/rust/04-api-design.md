@@ -1212,7 +1212,9 @@ between them, without subroutine ids for the caller to keep:
   that assigns on a read or a delete, reads after on anything but an
   update, and a program through a unique index or on a takeover of a
   scanned row, for later. A unique `OpShape` refuses `with_program`
-  and `reading_after`.
+  and `reading_after`. (Since 2026-12-16 a read, an update and a
+  delete through a unique index take a program and reads after, and
+  so does a unique `OpShape`; see "Through a unique index" below.)
 
 - **Checks (phase 11.5, 2026-11-23)**: `refuse_unless(cond, code)` on
   the builder, any number of times, each a condition the row must meet
@@ -1316,6 +1318,24 @@ between them, without subroutine ids for the caller to keep:
   `ic_request_set_program_on_insert(request, op, on_insert)`,
   `ic_instructions_load_op_type(b, reg)`, `ic_program_inserts(b)`,
   `IC_OP_TYPE_INSERT` and `IC_OP_TYPE_UPDATE`.
+
+- **Through a unique index (phase 11.18, 2026-12-16)**: the reference
+  runs an interpreted update and delete through a unique index, and
+  with its record interface a read too; ours refused every program
+  there. Now a read, an update and a delete through an index take a
+  program, and an update reads after, as by primary key: nothing new
+  in the API, only what `set_program`, `set_reads_after`,
+  `OpShape::with_program` and `OpShape::reading_after` no longer
+  refuse on a unique query or shape (and so `ic_apid_query_set_program`
+  and `ic_op_shape_with_program` in C). The request is the index's with
+  the interpreted section of a key request (chapter 05 §6.8). A write
+  through an index stays refused, with a program as without, as the
+  reference refuses it. A program may assign an indexed column, which
+  the update's own values still may not (Q12): the reference's client
+  overwrites those values from the key row, and a program's
+  assignment is made by the data node, which keeps the index. A query
+  with blob values runs no program, through an index as by primary
+  key.
 
 - **Outputs (phase 11.16, 2026-12-03)**: `output(n, value)` on the
   builder, 16 of them, each given once; the reference API has the

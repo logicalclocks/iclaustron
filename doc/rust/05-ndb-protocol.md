@@ -1105,6 +1105,23 @@ integration group `uk`, unless marked otherwise:
   through an index from the key row, so it cannot change them; we refuse
   such an update outright, and an insert or write through an index as
   before.
+- **Programs** (2026-12-16). An index request carries a program as a
+  key request does: flag bit 15 and the column section in its five
+  parts (§9.5). The coordinator reads the index's row with a request
+  of its own and then sends the operation on the table with the flags
+  word and the column section it was given, as `executeIndexOperation`
+  in `DbtcMain.cpp` has it, so the program, its inputs, the final
+  updates and the final reads all reach the row. The reference's
+  client sends an interpreted update and delete through an index and
+  refuses an interpreted write with 4200 (`NdbIndexOperation.cpp`).
+  Seen live on 26.10.1, the integration group `uidx`: an update, a
+  delete and a read of each kind through an index, each with a
+  condition, checks, outputs and for the update reads after; a
+  refusal comes back with the program's code, 6000 or one of the
+  application's own, under both abort options, and a key the index
+  does not hold with 626. A program that assigns the indexed column
+  moves the row in the index: it is found by the new value and no
+  longer by the old one, and a value another row has gives 893.
 - Out of index operation records gives 288 (not seen live).
 
 ### 6.9 A reply that never comes (4012)
