@@ -2417,9 +2417,9 @@ instructions after. Not yet seen by the author (Q22).
   input, 3000 turns and 5000; a scan filtered by the loop, and ended
   by a row whose loop runs too long. The C API's program test writes a
   loop through the header.
-- Not in it: an example, column tests in this builder, and the
-  instructions the writer does not write. The bitwise ones are next,
-  for both builders (11.7).
+- Not in it: column tests in this builder, and the instructions the
+  writer does not write. The bitwise ones are next, for both builders
+  (11.7), and the column tests came in 11.13.
 
 ### 11.7 Bitwise values and instructions (2026-11-24)
 
@@ -2448,7 +2448,7 @@ author (Q22).
   registers in one program. The C API's program test builds both kinds
   through the header.
 - Not in it: multiply, divide and remainder, which are as near and
-  not asked for (11.8 has them); an example.
+  not asked for (11.8 has them).
 - After a review the same day:
   - a shift is worked out also where its answer is known without it
     (`is_not_null` of a value never NULL, a comparison with a NULL
@@ -2507,7 +2507,6 @@ seen by the author (Q22).
   that adds a number's digits, and every instruction on registers in
   one program. The C API's program test builds both kinds through the
   header.
-- Not in it: doubles in registers; an example.
 
 ### 11.9 LIKE and NOT LIKE (2026-12-03)
 
@@ -2542,7 +2541,7 @@ of 11.7. Not yet seen by the author (Q22).
   code for a NULL. The C API's program test scans with both.
 - Not in it: an escape character of the caller's choosing, which the
   data node does not take; an empty pattern; the other column tests in
-  the `InstructionBuilder`; an example.
+  the `InstructionBuilder`.
 
 ### 11.10 A register copied, and compared with a small integer (2026-12-03)
 
@@ -2605,7 +2604,7 @@ reference API's builder has. Not yet seen by the author (Q22).
   chapter 10, decided 2026-12-11).
   Neither is tried any more, and the user guide warns of both.
 - Not in it: the reference API's conversions between numbers and
-  text, its searches and its sort; an example.
+  text, its searches and its sort.
 
 ### 11.13 Columns compared by instructions (2026-12-03)
 
@@ -2766,8 +2765,13 @@ row it inserts. A plain insert takes no program there either.
   on the cluster.
 - Not in it: a program on a write through a unique index, which the
   reference refuses too, or of a row with blob values, which runs no
-  program; the instructions that work in memory on a new row's
-  columns, which are mostly NULL there and were left untested.
+  program. The instructions that work in memory were left untested on
+  a new row's columns then, and tried on 2026-12-16: the reads and a
+  whole column written work there, an append is refused by the data
+  node with 888, and a part written was left alone, since a new row's
+  column is mostly NULL and that write to a NULL column stops the
+  data nodes (chapter 05 §9.6, the integration test
+  `wr_memory_instructions_work_on_the_row_a_write_inserts`).
 
 ### 11.18 Programs through a unique index (2026-12-16)
 

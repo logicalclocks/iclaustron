@@ -1013,6 +1013,14 @@ ret = ic_apid_conn_write_key(conn, query, trans, &args);
   in over the program's.
 - A column the program reads on a new row holds its default. Without a
   default it is NULL: a sum with it is NULL, and a comparison unknown.
+- The instructions that work in memory ("Memory" below) do so on a new
+  row too: a column read into memory is its default, or NULL, and
+  `write_column_from_memory` puts a whole column into the row that is
+  made. `append_column_from_memory` is for a row that is there: on a
+  new row the write fails with 888 and makes no row. Leave
+  `write_column_part` to rows that are there as well: a new row's
+  column is NULL unless it has a default, and that instruction is not
+  for a NULL column.
 - A `NOT NULL` column with no default must be given a value, by the
   write or by the program, or the insert fails.
 - Without `program_on_insert`, a write that inserted read nothing once

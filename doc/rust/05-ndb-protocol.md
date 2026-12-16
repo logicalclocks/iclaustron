@@ -2955,6 +2955,20 @@ subroutines, `SET_16`, `SET_32`, `SUBTRACT`, the immediates.
   insert with bit 27 and none without; a refusal on an insert, which
   made no row.
 
+  The instructions that work in memory, on a new row with bit 27
+  (2026-12-16; `DbtupExecQuery.cpp`, the integration test
+  `wr_memory_instructions_work_on_the_row_a_write_inserts`): a column
+  read whole or in part finds the default, and a NULL where there is
+  none; a column written whole from memory is in the row that is
+  made, over a default too, an integer too, and NULL for a size of 0,
+  and more than it holds fails with 842 and makes no row. The data
+  node takes a write of a whole column and of a part on an update and
+  on an insert, and an append on an update alone: on a new row it
+  fails with 888 and no row is made, seen for a column with a default
+  and for one that is NULL. A part written into a column of a new row
+  was not tried: the column is NULL there unless it has a default,
+  and such a write to a NULL column stops the data nodes (§9.2).
+
 ### 9.7 Our builders
 
 The `IC_WHERE_CONDITION` and `IC_CONDITIONAL_ASSIGNMENT` builders of

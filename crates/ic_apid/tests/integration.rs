@@ -18917,6 +18917,226 @@ fn wr_an_executors_write_runs_its_program_on_an_insert_when_asked() {
   assert_eq!(wr_row(81).as_deref(), Some("NULL,7,1"));
 }
 
+// ---- Memory instructions on the row a write inserts ----
+
+/// What an append fails with on a row that is being inserted.
+const IC_IT_WR_NOT_AN_UPDATE: i32 = 888;
+
+/// Make the `wrmem_api` table, empty: `dflt` and `n` have defaults,
+/// and `tag` and `out` are NULL in a new row.
+fn fill_wrmem() -> Option<()> {
+  mysql(&format!(
+    "CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.wrmem_api;
+     CREATE TABLE {db}.wrmem_api (
+       id INT NOT NULL PRIMARY KEY,
+       tag VARBINARY(16), dflt VARBINARY(16) DEFAULT 'abc',
+       n INT NOT NULL DEFAULT 7, `out` VARBINARY(40), w INT
+     ) ENGINE=NDB;",
+    db = IC_IT_DB
+  ))?;
+  Some(())
+}
+
+/// Row `id` of `wrmem_api` as MySQL has it: tag, dflt, n and out, the
+/// bytes in hexadecimal; none for no row.
+fn wrmem_row(id: i64) -> Option<String> {
+  let text = mysql(&format!(
+    "SELECT CONCAT_WS(',', IFNULL(HEX(tag), 'NULL'),
+       IFNULL(HEX(dflt), 'NULL'), n, IFNULL(HEX(`out`), 'NULL'))
+     FROM {}.wrmem_api WHERE id = {}",
+    IC_IT_DB, id
+  ))
+  .expect("the row");
+  let text = text.trim();
+  if text.is_empty() {
+    return None;
+  }
+  Some(text.to_string())
+}
+
+/// A write of row `id` of `wrmem_api`, which is not there, whose
+/// program is `steps` and then an accept, run on the insert: outputs 0
+/// to 2 if it committed, else the code it failed with. `steps` writes
+/// each of `outputs`.
+fn wrmem_insert(
+  conn: &mut ApidConnection,
+  t: &Table,
+  id: i64,
+  steps: &dyn Fn(&mut InstructionBuilder),
+) -> Result<[Option<i64>; 3], i32> {
+  assert_eq!(wrmem_row(id), None, "row {} is new", id);
+  let mut b = InstructionBuilder::new(&t.def);
+  steps(&mut b);
+  b.accept();
+  let program = b.finish().expect("the program");
+  let write = WrWrite {
+    id,
+    w: 1,
+    input: 0,
+    on_insert: true,
+    after: None,
+  };
+  let (state, qid, error) = wr_run(conn, t, &program, &write);
+  if state != CommitState::Committed {
+    assert_eq!(wrmem_row(id), None, "a refused insert leaves no row");
+    return Err(error.unwrap_or(-1));
+  }
+  let query = conn.query(qid).expect("the query");
+  Ok([query.output(0), query.output(1), query.output(2)])
+}
+
+#[test]
+fn wr_memory_instructions_work_on_the_row_a_write_inserts() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_wrmem().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "wrmem_api");
+  let tag = t.def.field_id("tag").expect("tag");
+  let dflt = t.def.field_id("dflt").expect("dflt");
+  let n = t.def.field_id("n").expect("n");
+  let out = t.def.field_id("out").expect("out");
+  let abc = hex_of(b"abc");
+  let untouched = format!("NULL,{},7,NULL", abc);
+
+  // A column read whole into memory finds the new row's default: dflt
+  // is its length byte and abc, four bytes in all. Output 0 the size,
+  // 1 the length byte, 2 the first of its bytes.
+  let reads = |b: &mut InstructionBuilder| {
+    b.set_integer(0, 0);
+    b.read_column_to_memory(dflt, 0, 1);
+    b.load(MemoryWidth::U8, 2, 4);
+    b.load(MemoryWidth::U8, 3, 5);
+    b.write_output(0, 1);
+    b.write_output(1, 2);
+    b.write_output(2, 3);
+  };
+  let gave = wrmem_insert(&mut conn, &t, 1, &reads);
+  assert_eq!(gave, Ok([Some(4), Some(3), Some(97)]));
+  assert_eq!(wrmem_row(1).as_deref(), Some(untouched.as_str()));
+
+  // An integer with a default is its four bytes, 7.
+  let reads_n = |b: &mut InstructionBuilder| {
+    b.set_integer(0, 0);
+    b.read_column_to_memory(n, 0, 1);
+    b.load(MemoryWidth::U32, 2, 4);
+    b.write_output(0, 1);
+    b.write_output(1, 2);
+  };
+  let gave = wrmem_insert(&mut conn, &t, 2, &reads_n);
+  assert_eq!(gave, Ok([Some(4), Some(7), None]));
+
+  // A column with no default is NULL in the new row: its size is NULL.
+  // Output 0 is 1 where it is, 0 where it is not.
+  let reads_null = |b: &mut InstructionBuilder| {
+    let is_null = b.label();
+    b.set_integer(0, 0);
+    b.set_integer(2, 1);
+    b.read_column_to_memory(tag, 0, 1);
+    b.jump_if_null(1, is_null);
+    b.set_integer(2, 0);
+    b.place(is_null);
+    b.write_output(0, 2);
+  };
+  let gave = wrmem_insert(&mut conn, &t, 3, &reads_null);
+  assert_eq!(gave, Ok([Some(1), None, None]));
+  assert_eq!(wrmem_row(3).as_deref(), Some(untouched.as_str()));
+
+  // A part of a column of the new row: two bytes of dflt from its
+  // first on, the length byte and a.
+  let reads_part = |b: &mut InstructionBuilder| {
+    b.set_integer(0, 0);
+    b.set_integer(1, 0);
+    b.set_integer(2, 2);
+    b.read_column_part(dflt, 0, 1, 2, 3);
+    b.load(MemoryWidth::U8, 4, 4);
+    b.load(MemoryWidth::U8, 5, 5);
+    b.write_output(0, 3);
+    b.write_output(1, 4);
+    b.write_output(2, 5);
+  };
+  let gave = wrmem_insert(&mut conn, &t, 4, &reads_part);
+  assert_eq!(gave, Ok([Some(2), Some(3), Some(97)]));
+
+  // `column` = `bytes`, which stand 4 bytes after the place in
+  // register 0; output 0 their number.
+  let writes = |column: u32, bytes: &'static [u8]| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, 16);
+      b.set_integer(1, 20);
+      b.copy_to_memory(1, 2, bytes);
+      b.write_column_from_memory(column, 0, 2);
+      b.write_output(0, 2);
+    }
+  };
+  // Into a column that is NULL in the new row, over one's default, and
+  // into an integer: the row is made with what the program wrote.
+  let gave = wrmem_insert(&mut conn, &t, 5, &writes(out, b"\x03xyz"));
+  assert_eq!(gave, Ok([Some(4), None, None]));
+  let xyz = format!("NULL,{},7,{}", abc, hex_of(b"xyz"));
+  assert_eq!(wrmem_row(5).as_deref(), Some(xyz.as_str()));
+  let gave = wrmem_insert(&mut conn, &t, 6, &writes(dflt, b"\x02hi"));
+  assert_eq!(gave, Ok([Some(3), None, None]));
+  let hi = format!("NULL,{},7,NULL", hex_of(b"hi"));
+  assert_eq!(wrmem_row(6).as_deref(), Some(hi.as_str()));
+  let gave = wrmem_insert(&mut conn, &t, 7, &writes(n, b"\x2A\x00\x00\x00"));
+  assert_eq!(gave, Ok([Some(4), None, None]));
+  let forty_two = format!("NULL,{},42,NULL", abc);
+  assert_eq!(wrmem_row(7).as_deref(), Some(forty_two.as_str()));
+
+  // More than the column holds is refused, and no row is made.
+  const OVER: &[u8; 18] = b"\x1101234567890123456";
+  let gave = wrmem_insert(&mut conn, &t, 8, &writes(tag, OVER));
+  assert_eq!(gave, Err(IC_IT_MEM_TOO_BIG));
+
+  // A size of 0 makes a column NULL, a default's too.
+  let nulls = |b: &mut InstructionBuilder| {
+    b.set_integer(0, 16);
+    b.set_integer(1, 0);
+    b.write_column_from_memory(dflt, 0, 1);
+    b.write_output(0, 1);
+  };
+  let gave = wrmem_insert(&mut conn, &t, 9, &nulls);
+  assert_eq!(gave, Ok([Some(0), None, None]));
+  assert_eq!(wrmem_row(9).as_deref(), Some("NULL,NULL,7,NULL"));
+
+  // A column of the new row copied to another: the default read, and
+  // written with the size the read gave.
+  let copies = |b: &mut InstructionBuilder| {
+    b.set_integer(0, 0);
+    b.read_column_to_memory(dflt, 0, 1);
+    b.write_column_from_memory(out, 0, 1);
+    b.write_output(0, 1);
+  };
+  let gave = wrmem_insert(&mut conn, &t, 10, &copies);
+  assert_eq!(gave, Ok([Some(4), None, None]));
+  let copied = format!("NULL,{},7,{}", abc, abc);
+  assert_eq!(wrmem_row(10).as_deref(), Some(copied.as_str()));
+
+  // An append is for an update alone: on the row a write inserts the
+  // data node refuses it with 888, to a column with a default as to
+  // one that is NULL, and no row is made. The bytes stand 8 bytes
+  // after the place in register 0, a length byte first.
+  let appends = |column: u32| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, 0);
+      b.set_integer(1, 8);
+      b.copy_to_memory(1, 2, b"\x02!?");
+      b.append_column_from_memory(column, 0, 2);
+      b.write_output(0, 2);
+    }
+  };
+  for (id, column) in [(11, dflt), (12, tag)] {
+    let gave = wrmem_insert(&mut conn, &t, id, &appends(column));
+    assert_eq!(gave, Err(IC_IT_WR_NOT_AN_UPDATE), "row {}", id);
+  }
+}
+
 // ---- Programs through a unique index ----
 
 /// The code [`uidx_take`] refuses with: val is too little, or NULL.
