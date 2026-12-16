@@ -57,6 +57,10 @@ name = "conditional_update"
 path = "conditional_update.rs"
 
 [[example]]
+name = "programs"
+path = "programs.rs"
+
+[[example]]
 name = "auto_increment"
 path = "auto_increment.rs"
 
