@@ -701,7 +701,7 @@ value that changes between operations belongs in an input.
   write through an index is refused with a program as without.
 
 **When the condition does not hold**, a scan passes the row over. A key
-operation is refused: with 6000 where it aborts on error, which rolls
+operation is refused: with 7500 where it aborts on error, which rolls
 its transaction back, and with 626, as if there were no row, where it
 ignores errors. A comparison with a NULL is unknown, as in SQL, and only
 a condition that is true lets the row through. A conditional update is
@@ -710,7 +710,7 @@ as for any update.
 
 **Checks: codes of your own.** A program's one condition says only
 that the row missed it. A check is a condition with a code of the
-application's own, 6001 to 6999 (`IC_NDB_ERROR_OWN_FIRST` to
+application's own, 6000 to 6999 (`IC_NDB_ERROR_OWN_FIRST` to
 `IC_NDB_ERROR_OWN_LAST`), and a program may have several:
 `b.refuse_unless(cond, code)` (`ic_program_refuse_unless`). They are
 made in the order given, before the program's condition and its
@@ -761,8 +761,10 @@ operation aborts on error the transaction rolls back and says the code,
 where it ignores errors the operation fails alone with it. A row that
 is not there is still 626. The library knows nothing of what a code
 means: every one is a user error, permanent. A code outside the range
-fails the finish (`IC_ERROR_BAD_PROGRAM`); 6000 is the library's, for
-the program's condition. Checks are for key operations, reads, updates
+fails the finish (`IC_ERROR_BAD_PROGRAM`). The range is the one NDB
+keeps for applications, all of it, as in the C++ NDB API; the
+library's own code for a missed condition, 7500
+(`IC_NDB_ERROR_CONDITION`), is outside it. Checks are for key operations, reads, updates
 and deletes by primary key or through a unique index: a scan would
 end on such a code, so it refuses a program that has them
 (`IC_ERROR_NOT_SUPPORTED`).
@@ -1180,9 +1182,9 @@ same way, with the same inputs.
 - memory: "Memory" below;
 - endings: `accept()`; `accept_last()`, the row passed as its
   fragment's last, as "A fragment's last row" has it, and as `accept()`
-  on a key operation; `refuse()`, as a missed condition, 6000 or 626
+  on a key operation; `refuse()`, as a missed condition, 7500 or 626
   by the abort option and a row passed over in a scan; and
-  `refuse_with(code)` with a code of your own, 6001 to 6999, on key
+  `refuse_with(code)` with a code of your own, 6000 to 6999, on key
   operations only.
 
 This one sets `w` to `val` times `n` by adding, and refuses a negative
@@ -1376,7 +1378,7 @@ for the table its builder was made over, and is refused on another's
 operations (`IC_ERROR_BAD_PROGRAM`).
 
 The `conditional_update` example runs an optimistic update, once
-committed and once refused with 6000, a counter read back after its
+committed and once refused with 7500, a counter read back after its
 update, a scan with a filter, and an update with two checks, refused
 with 6001 and with 6002 and then committed.
 
@@ -1658,7 +1660,23 @@ in the `pipeline` example's statics.
 
 An error is a code. 7000 and up are iClaustron's own; small positive
 codes are the operating system's; the rest are NDB's, as the data nodes
-report them. Each has:
+report them.
+
+| Codes | Whose |
+|---|---|
+| 1 to about 130 | the operating system's |
+| up to 5999, and 20000 to 21999 | NDB's: the data nodes', the C++ NDB API's and the management server's |
+| 6000 to 6999 | yours: what a program's checks refuse with (section 6). NDB keeps this range for applications and so does iClaustron |
+| 7000 to 7499 | iClaustron's own, raised in the library: `IC_ERROR_*`, 7000 to 7166 so far |
+| 7500 to 7599 | iClaustron's too, but given back by a data node: the codes the library puts in a program for the data node to refuse a row with. One so far, 7500 (`IC_NDB_ERROR_CONDITION`), a row that missed its program's condition |
+
+No error of a data node, of the management server or of a MySQL server
+is in the 7000s, so a code there is always iClaustron's. (A data node
+that stops says why with a number of its own, and two of those are
+7200 and 7400; they are in its log, never an operation's error, and
+iClaustron uses neither.)
+
+Each error has:
 
 - a **category**: `User` (the request was wrong: no such row, a
   duplicate key), `Internal`, or `External` (a node failure, an
@@ -1694,8 +1712,8 @@ asked for once it has completed.
 | 886 | a program ran too long on a row and the data node ended it | user |
 | 887 | a program divided by 0 | user |
 | 891 | a program shifted by a count of bits that is not 0 to 63 | user |
-| 6000 | a program's condition did not hold, on an operation that aborts on error | user |
-| 6001–6999 | the row missed a check of a program, which refused it with this code of the application's own | user |
+| 6000–6999 | the row missed a check of a program, which refused it with this code of the application's own | user |
+| 7500 | a program's condition did not hold, on an operation that aborts on error (`IC_NDB_ERROR_CONDITION`) | user |
 | 241, 283, 284, 709, 710, 723 | the table or index changed or went since it was bound | user: bind again |
 | 266 | a lock wait timed out, probably a deadlock | temporary |
 | 274, 296 | a scan waited too long for a lock; a scan's batch was kept too long | temporary |

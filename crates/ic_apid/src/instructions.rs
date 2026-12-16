@@ -35,9 +35,9 @@
 //!
 //! **Endings.** `accept` lets the row pass. `refuse` refuses it as a
 //! missed condition is refused: a scan skips the row, and a key
-//! operation fails with 6000 where it aborts on error and with 626
+//! operation fails with 7500 where it aborts on error and with 626
 //! where it ignores errors. `refuse_with` refuses it with a code of the
-//! application's own, 6001 to 6999, whatever the abort option; a scan
+//! application's own, 6000 to 6999, whatever the abort option; a scan
 //! would end on one, so it does not take a program that has any. The
 //! last instruction is an ending or a jump, so that no row runs off
 //! the end.
@@ -788,7 +788,7 @@ impl InstructionBuilder {
   }
 
   /// End: the row is refused as a missed condition is. A scan passes
-  /// it over; a key operation fails with 6000 where it aborts on error
+  /// it over; a key operation fails with 7500 where it aborts on error
   /// and with 626 where it ignores errors.
   pub fn refuse(&mut self) {
     self.refusals.push(self.w.len() as u32);
@@ -797,7 +797,7 @@ impl InstructionBuilder {
   }
 
   /// End: the row is refused with `code`, a code of the application's
-  /// own, 6001 to 6999, whatever the operation's abort option. Key
+  /// own, 6000 to 6999, whatever the operation's abort option. Key
   /// operations only: a scan does not take a program that has one.
   pub fn refuse_with(&mut self, code: u32) {
     if code < u32::from(interp::IC_REFUSE_OWN_FIRST)
@@ -1221,7 +1221,7 @@ mod tests {
     // its own.
     let mut out: Vec<u32> = Vec::new();
     p.code_into(interp::IC_REFUSE_CONDITION, &mut out);
-    assert_eq!(out[12], 0x1770_0013);
+    assert_eq!(out[12], 0x1d4c_0013);
     assert_eq!(out[13], 0x1771_0013);
   }
 
@@ -2397,7 +2397,7 @@ mod tests {
       bad
     );
     // Codes that are not the application's.
-    for code in [0u32, 626, 6000, 7000] {
+    for code in [0u32, 626, 5999, 7000, 7500] {
       let mut b = InstructionBuilder::new(&test_table());
       b.refuse_with(code);
       let e = b.finish().expect_err("code");

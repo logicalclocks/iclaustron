@@ -4,7 +4,7 @@
  * - An update of a row's name that happens only while its val is still
  *   the value the application read, as an optimistic lock: once with
  *   val as it is, which commits, and once with a val that is out of
- *   date, which the data node refuses with 6000.
+ *   date, which the data node refuses with 7500.
  * - A counter: val plus an input, with nothing read first, and the new
  *   value read back after the update, all in one round trip.
  * - A scan whose filter passes over, on the data nodes, every row but
@@ -28,7 +28,7 @@
  * 7 and 9 have a name. */
 #define EX_COND_VAL_ABOVE 40
 /* Codes of this example's own, which an application's are from
- * IC_NDB_ERROR_OWN_FIRST to IC_NDB_ERROR_OWN_LAST, 6001 to 6999: the
+ * IC_NDB_ERROR_OWN_FIRST to IC_NDB_ERROR_OWN_LAST, 6000 to 6999: the
  * row's code is not the caller's, and val is less than the amount to
  * take. */
 #define EX_COND_NOT_OURS 6001
@@ -149,7 +149,7 @@ int main(int argc, char **argv)
   /* 1. The optimistic update of row 300's name, whose val is 0: only
    * while val is still input 0. The program and the query are made once;
    * each use sets the input. A missed condition rolls the transaction
-   * back with 6000 where the update aborts on error, and fails this
+   * back with 7500 where the update aborts on error, and fails this
    * update alone with 626 where it ignores errors. */
   EX_CHECK(ic_program_builder_create(table, &b));
   same = ic_program_compare(b, IC_CMP_EQ, ic_program_column(b, val),

@@ -7,7 +7,7 @@
 //! - An update of a row's name that happens only while its val is still
 //!   the value the application read, as an optimistic lock: once with
 //!   val as it is, which commits, and once with a val that is out of
-//!   date, which the data node refuses with 6000.
+//!   date, which the data node refuses with 7500.
 //! - A counter: val plus an input, with nothing read first, and the new
 //!   value read back after the update, all in one round trip.
 //! - A scan whose filter passes over, on the data nodes, every row but
@@ -60,7 +60,7 @@ const EX_COND_ROWS: u32 = 10;
 /// 5, 7 and 9 have a name.
 const EX_COND_VAL_ABOVE: i64 = 40;
 /// A code of this example's own: the row's code is not the caller's.
-/// An application's codes are 6001 to 6999.
+/// An application's codes are 6000 to 6999.
 const EX_COND_NOT_OURS: u32 = 6001;
 /// A code of this example's own: val is less than the amount to take.
 const EX_COND_TOO_LITTLE: u32 = 6002;
@@ -222,7 +222,7 @@ fn run(args: &[String]) -> Result<(), IcError> {
     query.set_input(0, expected)?;
     put_u32(&id_rec, query.key_row_mut(), t1.id, EX_COND_FIRST)?;
     put_varchar(&name_rec, query.attr_row_mut(), t1.name, Some(name))?;
-    // A missed condition rolls the transaction back with 6000 where the
+    // A missed condition rolls the transaction back with 7500 where the
     // update aborts on error, and fails this update alone with 626
     // where it ignores errors.
     let ended =

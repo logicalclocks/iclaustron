@@ -1201,7 +1201,8 @@ between them, without subroutine ids for the caller to keep:
   `is_not_null`, `and`, `or`, `not`; `assign(column, value)` and
   `assign_if(column, value, cond)`; `finish(Some(top))`, or
   `finish(None)` for a program that only assigns, giving an
-  `Arc<Program>`. A missed condition refuses with 6000 where the
+  `Arc<Program>`. A missed condition refuses with 7500 (6000 until
+  2026-12-16, phase 11.19) where the
   operation aborts on error and 626 where it ignores errors; a scan's
   always 626, which passes the row over. An update's attribute row is
   written after the program, after the program's own constants, so a
@@ -1218,7 +1219,8 @@ between them, without subroutine ids for the caller to keep:
 
 - **Checks (phase 11.5, 2026-11-23)**: `refuse_unless(cond, code)` on
   the builder, any number of times, each a condition the row must meet
-  and the code of the application's own, 6001 to 6999, that the
+  and the code of the application's own, 6000 to 6999 (6001 to 6999
+  until phase 11.19), that the
   program refuses with when it does not; another code fails the finish
   (`IC_ERROR_BAD_PROGRAM`). The checks come first, in the order given,
   then the condition and the assignments, and unknown counts as
@@ -1230,7 +1232,7 @@ between them, without subroutine ids for the caller to keep:
   too. `Program::own_codes()` says a program has checks; a scan
   refuses such a program (`IC_ERROR_NOT_SUPPORTED`), on a connection
   and as a `ScanShape`, since any code but 626 and 899 ends a scan
-  (chapter 05 §9.4). The error table classes 6001 to 6999 as raised by
+  (chapter 05 §9.4). The error table classes 6000 to 6999 as raised by
   the application's program, permanent, with one text for all.
 
 - **Bitwise values (phase 11.7, 2026-11-24)**: `bit_and(a, b)`,
@@ -1496,8 +1498,8 @@ names and its shape stand as built (chapter 10, 2026-12-16).
 - **Endings**: `accept()`; `accept_last()` since phase 11.15, the
   row its fragment's last, which makes the program one a continuous
   scan refuses; `refuse()`, whose word is among those
-  rewritten as the program goes out, 626 or 6000; `refuse_with(code)`,
-  6001 to 6999, which makes the program one with codes of its own, so
+  rewritten as the program goes out, 626 or 7500; `refuse_with(code)`,
+  6000 to 6999, which makes the program one with codes of its own, so
   a scan refuses it as it refuses one with checks.
 - **`finish()`** gives the builder's first error, else checks that
   every label a jump goes to is placed, that the last instruction is an
@@ -1702,7 +1704,14 @@ as it refuses everything, though they never reach the executor.
 
 `IcError` is a code: 7000 and up iClaustron's own, small positive codes
 operating system errors, others NDB codes as the data nodes report
-them. Every error has a category (`User`, `Internal`, `External`), a
+them. Of the 7000s, which no error of RonDB's or of MySQL's is in
+(chapter 05 §10), 7000 to 7499 are the errors the library raises
+itself (`IC_FIRST_ERROR` to `IC_LAST_ERROR`, 7166 so far), and the
+block 7500 to 7599 (`IC_FIRST_REFUSAL` to `IC_LAST_REFUSAL`) is kept
+for the codes the library puts in a program and a data node gives
+back: 7500, a missed condition, is the one there is (phase 11.19).
+Those come as NDB errors do and are in the NDB error table. 6000 to
+6999 is the application's, whole, as NDB has it. Every error has a category (`User`, `Internal`, `External`), a
 severity (`Warning`, `Temporary`, `Error`, `Stop`), and a text;
 `is_temporary()` says whether the same request may well succeed if
 tried again, as for a node failure or an overload. An unknown outcome,
@@ -1966,8 +1975,8 @@ the caller frees; `ic_request_set_input(req, op, n, value)`,
 `ic_scan_reader_set_input(reader, n, value)`. Checks (phase 11.5):
 `ic_program_refuse_unless(b, cond, code)` and
 `ic_program_refuse_if(b, cond, code)`, with `IC_NDB_ERROR_OWN_FIRST`
-(6001) and `IC_NDB_ERROR_OWN_LAST` (6999). `IC_NDB_ERROR_CONDITION`
-(6000), `IC_ERROR_CONDITION_TOO_COMPLEX` (7130),
+(6000) and `IC_NDB_ERROR_OWN_LAST` (6999). `IC_NDB_ERROR_CONDITION`
+(7500), `IC_ERROR_CONDITION_TOO_COMPLEX` (7130),
 `IC_ERROR_NOT_COMPARABLE` (7164), `IC_ERROR_BAD_PROGRAM` (7165),
 `IC_PROGRAM_INPUTS` (16).
 

@@ -86,7 +86,7 @@ const EX_NO_VAL: u32 = EX_FIRST + 9;
 /// The row exercise 5 deletes and writes.
 const EX_COUNTER: u32 = 420;
 
-// Codes of this example's own. An application's are 6001 to 6999.
+// Codes of this example's own. An application's are 6000 to 6999.
 /// The row's code is not the caller's.
 const EX_NOT_OURS: u32 = 6001;
 /// val is less than the amount to take.
@@ -273,7 +273,7 @@ fn ids_of(rows: &[(u32, Option<i64>)]) -> Vec<u32> {
 /// Exercise 1. Checks.
 ///
 /// A program's one condition says only that the row missed
-/// it (6000). A check has a code of your own, a program may have
+/// it (7500). A check has a code of your own, a program may have
 /// several, and the operation fails with the code of the first one its
 /// row does not get past.
 fn checks(
@@ -763,7 +763,7 @@ fn through_a_unique_index(
   )?;
 
   // A delete of the row whose code is 420, exercise 5's, only while its
-  // val is still what was read: 15. A missed condition is 6000 where
+  // val is still what was read: 15. A missed condition is 7500 where
   // the operation aborts on error, as a delete does unless told not to.
   let q = query_of(conn, query)?;
   q.set_program(Some(&unchanged))?;
@@ -774,7 +774,7 @@ fn through_a_unique_index(
     query_of(conn, query)?.set_input(0, read)?;
     let ended = run_query(conn, t1, query, Op::Delete)?;
     println!("   by code 420, delete if val is {}: {:?}", read, ended);
-    check(ended == expected, "6000, then committed")?;
+    check(ended == expected, "7500, then committed")?;
   }
   let mut key = t1.row();
   put_u32(&t1.rec, &mut key, t1.id, EX_COUNTER)?;

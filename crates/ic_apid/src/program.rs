@@ -49,11 +49,11 @@
 //! `IC_ERROR_CONDITION_TOO_COMPLEX`.
 //!
 //! **The refusal's code** is set as the program goes out with an
-//! operation: 626 where a missed condition is not to abort, 6000 where
+//! operation: 626 where a missed condition is not to abort, 7500 where
 //! it is (chapter 05 §9.4).
 //!
 //! **Checks** are conditions with refusal codes of the application's
-//! own, 6001 to 6999, so that a failed operation says which of them the
+//! own, 6000 to 6999, so that a failed operation says which of them the
 //! row missed. They come first, in the order given, each jumping to a
 //! `REFUSE` of its own when it is not true; those stand after the rest
 //! of the program, so every jump still goes forward. A check's code is
@@ -556,7 +556,7 @@ impl ProgramBuilder {
   }
 
   /// A check: unless `condition` is true the program refuses the row
-  /// with `code`, a code of the application's own, 6001 to 6999
+  /// with `code`, a code of the application's own, 6000 to 6999
   /// (`IC_ERROR_BAD_PROGRAM` for another). Checks are made in the order
   /// given, before the program's condition and its assignments, and the
   /// first the row misses decides the code; a condition that is unknown,
@@ -2659,7 +2659,7 @@ mod tests {
     p.code_into(interp::IC_REFUSE_CONDITION, &mut out);
     assert_eq!(
       out,
-      [1, 0x0004_5097, 0x0001_0004, 0x0002_e630, 0x12, 0x1770_0013]
+      [1, 0x0004_5097, 0x0001_0004, 0x0002_e630, 0x12, 0x1d4c_0013]
     );
     out.clear();
     p.code_into(interp::IC_REFUSE_NO_ROW, &mut out);
@@ -2936,7 +2936,7 @@ mod tests {
     // A code that is not the application's is refused here too.
     let mut f = Fixture::new();
     let above = f.compare_int(Cmp::Gt, VAL, 100);
-    f.b.refuse_if(above, 6000);
+    f.b.refuse_if(above, 7500);
     assert_eq!(
       f.b.finish(None).expect_err("code").code,
       err::IC_ERROR_BAD_PROGRAM
@@ -2968,7 +2968,7 @@ mod tests {
     );
     let mut out = Vec::new();
     p.code_into(interp::IC_REFUSE_CONDITION, &mut out);
-    assert_eq!(out[7], 0x1770_0013);
+    assert_eq!(out[7], 0x1d4c_0013);
     assert_eq!(out[8], 0x1b57_0013);
     assert_eq!(out[..7], p.words()[..7]);
     out.clear();
@@ -2988,12 +2988,20 @@ mod tests {
 
   #[test]
   fn a_check_takes_only_a_code_of_the_applications_own() {
-    for code in [0, 626, 899, 6000, 7000, 70_000] {
+    for code in [0, 626, 899, 5999, 7000, 7500, 70_000] {
       let mut f = Fixture::new();
       let above = f.compare_int(Cmp::Gt, VAL, 100);
       f.b.refuse_unless(above, code);
       let e = f.b.finish(None).expect_err("code");
       assert_eq!(e.code, err::IC_ERROR_BAD_PROGRAM, "code {}", code);
+    }
+    // The whole of the range NDB keeps for programs is the
+    // application's, its first code and its last.
+    for code in [6000, 6999] {
+      let mut f = Fixture::new();
+      let above = f.compare_int(Cmp::Gt, VAL, 100);
+      f.b.refuse_unless(above, code);
+      assert!(f.b.finish(None).is_ok(), "code {}", code);
     }
     // A condition the builder did not make.
     let mut f = Fixture::new();

@@ -64,7 +64,7 @@
 //! column section in five parts (chapter 05 §9.5): on a read, an update
 //! or a delete, by primary key or through a unique index, and on a
 //! write by primary key, a program that assigns only on an update or a
-//! write, and reads after the program only on those. Its refusal says 6000
+//! write, and reads after the program only on those. Its refusal says 7500
 //! where the operation aborts on error and 626 where it ignores errors,
 //! so that a missed condition aborts the transaction only where the
 //! abort option says (§9.4).
@@ -2700,7 +2700,7 @@ pub(crate) fn build_attr_section(
 
 /// An interpreted operation's column section (chapter 05 §9.5): the
 /// inputs its program reads and, for a read, what to read, before the
-/// program; the program, refusing with 6000 where the operation aborts
+/// program; the program, refusing with 7500 where the operation aborts
 /// on error and with 626 where it ignores errors (§9.4); for an update
 /// the program's constants and then the attribute row's values, written
 /// after it, a write's as an update's but with its key columns; and

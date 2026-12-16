@@ -477,7 +477,7 @@ impl KeyOp {
   }
 
   /// Why it failed, if it did: 626 for a row that is not there, 630 for
-  /// one that is, 6000 for a row its program refused where that aborts,
+  /// one that is, 7500 for a row its program refused where that aborts,
   /// or the transaction's error when that failed it.
   pub fn error(&self) -> Option<IcError> {
     self.error

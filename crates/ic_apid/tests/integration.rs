@@ -12020,7 +12020,7 @@ fn assign_a_missed_condition_aborts_only_where_asked() {
   }
 
   // With the writes' default, abort on error: the transaction rolls
-  // back, the plain update with it, and says 6000.
+  // back, the plain update with it, and says 7500.
   for (option, aborts, tried) in [
     (AbortOption::Default, true, 1i64),
     (AbortOption::IgnoreError, false, 2i64),
@@ -12065,11 +12065,11 @@ fn assign_a_missed_condition_aborts_only_where_asked() {
       let codes = [query_error, trans_error];
       let mut said: bool = false;
       for code in codes.into_iter().flatten() {
-        if code.code == 6000 {
+        if code.code == 7500 {
           said = true;
         }
       }
-      assert!(said, "6000 said: {:?} {:?}", query_error, trans_error);
+      assert!(said, "7500 said: {:?} {:?}", query_error, trans_error);
       assert_eq!(w, 0, "the plain update rolled back with it");
     } else {
       assert_eq!(state, CommitState::Committed, "{:?}", trans_error);
@@ -12109,11 +12109,11 @@ fn assign_a_missed_condition_aborts_only_where_asked() {
   assert_eq!(state, CommitState::RolledBack, "{:?}", trans_error);
   let mut said: bool = false;
   for code in [query_error, trans_error].into_iter().flatten() {
-    if code.code == 6000 {
+    if code.code == 7500 {
       said = true;
     }
   }
-  assert!(said, "6000 said: {:?} {:?}", query_error, trans_error);
+  assert!(said, "7500 said: {:?} {:?}", query_error, trans_error);
 }
 
 // ---- Checks: refusal codes of the application's own (phase 11.5) ----
@@ -12261,7 +12261,7 @@ fn refuse_an_update_says_which_check_its_row_missed() {
         assert_eq!(state, CommitState::RolledBack, "{}", what);
         let mut said: bool = false;
         for e in [query_error, trans_error].into_iter().flatten() {
-          assert_ne!(e.code, 6000, "{}", what);
+          assert_ne!(e.code, 7500, "{}", what);
           assert_ne!(
             e.code,
             key_op::IC_NDB_ERROR_NO_SUCH_ROW as i32,
@@ -12397,13 +12397,13 @@ fn refuse_a_check_and_the_condition_each_keep_their_code() {
 
   // Row 3 misses the check, and the condition too: the check's code
   // whatever the abort option. Row 2 passes the check and misses the
-  // condition: 6000 where the update aborts on error, 626 where it
+  // condition: 7500 where the update aborts on error, 626 where it
   // ignores errors. Row 1 passes both and is updated.
   let no_row = key_op::IC_NDB_ERROR_NO_SUCH_ROW as i32;
   let cases: [(i64, AbortOption, Option<i32>); 6] = [
     (3, AbortOption::Default, Some(IC_IT_REF_VERSION)),
     (3, AbortOption::IgnoreError, Some(IC_IT_REF_VERSION)),
-    (2, AbortOption::Default, Some(6000)),
+    (2, AbortOption::Default, Some(7500)),
     (2, AbortOption::IgnoreError, Some(no_row)),
     (1, AbortOption::Default, None),
     (1, AbortOption::IgnoreError, None),
@@ -12444,7 +12444,7 @@ fn refuse_a_check_and_the_condition_each_keep_their_code() {
         for e in [query_error, trans_error].into_iter().flatten() {
           said = said || e.code == code;
           // No other refusal's code is said in its place.
-          for other in [IC_IT_REF_VERSION, 6000, no_row] {
+          for other in [IC_IT_REF_VERSION, 7500, no_row] {
             assert!(other == code || e.code != other, "{}", what);
           }
         }
@@ -12889,13 +12889,13 @@ fn loop_an_update_multiplies_by_adding_in_the_data_node() {
     (AbortOption::Default, true),
     (AbortOption::IgnoreError, false),
   ] {
-    // Row 2, a NULL val: the plain refusal, 6000 or 626 by the option.
+    // Row 2, a NULL val: the plain refusal, 7500 or 626 by the option.
     let (state, qe, te) =
       loop_update(&mut conn, &t, &key_rec, guarded, 2, option);
     let what = format!("aborts {}: {:?} {:?}", aborts, qe, te);
     if aborts {
       assert_eq!(state, CommitState::RolledBack, "{}", what);
-      assert!(loop_said(6000, qe, te), "{}", what);
+      assert!(loop_said(7500, qe, te), "{}", what);
     } else {
       assert_eq!(state, CommitState::Committed, "{}", what);
       assert_eq!(
@@ -12911,7 +12911,7 @@ fn loop_an_update_multiplies_by_adding_in_the_data_node() {
       loop_update(&mut conn, &t, &key_rec, guarded, 3, option);
     let what = format!("aborts {}: {:?} {:?}", aborts, qe, te);
     assert!(loop_said(IC_IT_LOOP_NEGATIVE, qe, te), "{}", what);
-    assert!(!loop_said(6000, qe, te), "{}", what);
+    assert!(!loop_said(7500, qe, te), "{}", what);
     if aborts {
       assert_eq!(state, CommitState::RolledBack, "{}", what);
     } else {
@@ -13297,7 +13297,7 @@ fn bits_a_loop_counts_the_bits_set() {
     let (state, qe, te) =
       loop_update(&mut conn, &t, &key_rec, guarded, id, AbortOption::Default);
     assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
-    assert!(loop_said(6000, qe, te), "row {}: {:?} {:?}", id, qe, te);
+    assert!(loop_said(7500, qe, te), "row {}: {:?} {:?}", id, qe, te);
   }
 
   // Every instruction on registers: w = ((val AND n) OR (val XOR n))
@@ -14033,7 +14033,7 @@ fn like_an_update_is_guarded_by_a_pattern() {
   let (state, qe, te) =
     loop_update(&mut conn, &t, &key_rec, guarded, 5, AbortOption::Default);
   assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
-  assert!(loop_said(6000, qe, te), "{:?} {:?}", qe, te);
+  assert!(loop_said(7500, qe, te), "{:?} {:?}", qe, te);
 
   // By instructions, each way out with a code of its own: w = 9 for a
   // name like 'r_', 6012 for one that is not, and 6011 for a NULL,
@@ -18075,7 +18075,7 @@ fn out_a_key_operation_reads_back_what_its_program_gave() {
   assert_eq!(query.output(0), None);
   let (state, qid, error) = out_run(&mut conn, &t, &program, None, 2, 11);
   assert_eq!(state, CommitState::RolledBack);
-  assert_eq!(error, Some(6000));
+  assert_eq!(error, Some(7500));
   assert_eq!(conn.query(qid).expect("the query").output(2), None);
 
   // An update: the output is the val the row had, and the update is
@@ -18640,7 +18640,7 @@ fn wr_a_write_runs_its_program_on_a_row_that_is_there() {
   // 120 is not below 100: refused, as an update would be.
   let (state, _, error) = wr_run(&mut conn, &t, &program, &write);
   assert_eq!(state, CommitState::RolledBack);
-  assert_eq!(error, Some(6000));
+  assert_eq!(error, Some(7500));
   assert_eq!(wr_row(6).as_deref(), Some("120,7,98"));
   assert_eq!(conn.unexpected(), 0);
 }
@@ -18915,6 +18915,90 @@ fn wr_an_executors_write_runs_its_program_on_an_insert_when_asked() {
   assert_eq!(wr_row(7).as_deref(), Some("74,7,1"));
   assert_eq!(wr_row(80).as_deref(), Some("4,7,1"));
   assert_eq!(wr_row(81).as_deref(), Some("NULL,7,1"));
+}
+
+#[test]
+fn refuse_a_check_may_say_6000_and_a_missed_condition_says_7500() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_ref().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "ref_api");
+  let version = t.def.field_id("version").expect("version");
+  let balance = t.def.field_id("balance").expect("balance");
+  let key_rec = record_over(&t, &["id"]);
+  let note_rec = record_over(&t, &["note"]);
+
+  // Unless version = input 0 refuse with 6000, the first code of the
+  // range NDB keeps for applications; the condition balance >= input 1.
+  let mut b = ProgramBuilder::new(&t.def);
+  let has = b.column(version);
+  let read = b.input(0);
+  let same = b.compare(Cmp::Eq, has, read);
+  b.refuse_unless(same, 6000);
+  let held = b.column(balance);
+  let amount = b.input(1);
+  let enough = b.compare(Cmp::Ge, held, amount);
+  let program = b.finish(Some(enough)).expect("the program");
+  assert!(program.own_codes());
+
+  let qid = conn
+    .create_query(&t.def, &key_rec, &note_rec)
+    .expect("a query");
+  {
+    let query = conn.query_mut(qid).expect("the query");
+    query.set_program(Some(&program)).expect("the program");
+    query.set_input(0, 5).expect("the version");
+    query.set_input(1, 50).expect("the amount");
+    put_into(&t, &note_rec, query.attr_row_mut(), "note", "1");
+  }
+  let update = UidxOp::Write(WriteKind::Update);
+  let no_row = key_op::IC_NDB_ERROR_NO_SUCH_ROW as i32;
+  // Row 3 misses the check, and says the application's 6000 under
+  // either abort option. Row 2 passes it and misses the condition:
+  // the library's 7500 where the update aborts on error, and 626 where
+  // it ignores errors. Row 1 passes both.
+  for (id, aborts, ignores) in [
+    ("3", Some(6000), Some(6000)),
+    ("2", Some(7500), Some(no_row)),
+    ("1", None, None),
+  ] {
+    let query = conn.query_mut(qid).expect("the query");
+    put_into(&t, &key_rec, query.key_row_mut(), "id", id);
+    let (state, query_error, _) =
+      uidx_run(&mut conn, &t, qid, update, AbortOption::IgnoreError);
+    assert_eq!(state, CommitState::Committed, "row {}", id);
+    assert_eq!(query_error, ignores, "row {}", id);
+    let (state, query_error, trans_error) =
+      uidx_run(&mut conn, &t, qid, update, AbortOption::Default);
+    match aborts {
+      Some(code) => {
+        assert_eq!(state, CommitState::RolledBack, "row {}", id);
+        assert!(
+          query_error == Some(code) || trans_error == Some(code),
+          "row {}: {:?} {:?}",
+          id,
+          query_error,
+          trans_error
+        );
+      }
+      None => assert_eq!(state, CommitState::Committed, "row {}", id),
+    }
+  }
+  // The library's code is no application's: it is known to the error
+  // table as the missed condition, and no check may be given it.
+  assert!(IcError::new(7500).is_ndb_error());
+  let mut b = ProgramBuilder::new(&t.def);
+  let has = b.column(version);
+  let read = b.input(0);
+  let same = b.compare(Cmp::Eq, has, read);
+  b.refuse_unless(same, 7500);
+  let e = b.finish(None).expect_err("a code that is the library's");
+  assert_eq!(e.code, err::IC_ERROR_BAD_PROGRAM);
 }
 
 // ---- Memory instructions on the row a write inserts ----
@@ -19327,7 +19411,7 @@ fn uidx_an_update_through_a_unique_index_runs_its_program() {
   let no_row = key_op::IC_NDB_ERROR_NO_SUCH_ROW as i32;
   assert_eq!(ended, (CommitState::Committed, Some(no_row), None));
 
-  // A program's condition: 6000 where the update aborts on error, 626
+  // A program's condition: 7500 where the update aborts on error, 626
   // where it ignores errors, and the update made where it holds.
   {
     let query = conn.query_mut(qid).expect("the query");
@@ -19339,7 +19423,7 @@ fn uidx_an_update_through_a_unique_index_runs_its_program() {
     uidx_run(&mut conn, &t, qid, update, aborts);
   assert_eq!(state, CommitState::RolledBack);
   assert!(
-    query_error == Some(6000) || trans_error == Some(6000),
+    query_error == Some(7500) || trans_error == Some(7500),
     "{:?} {:?}",
     query_error,
     trans_error
@@ -19432,7 +19516,7 @@ fn uidx_a_delete_and_a_read_through_a_unique_index_run_their_program() {
     uidx_run(&mut conn, &t, qid, read, aborts);
   assert_eq!(state, CommitState::RolledBack);
   assert!(
-    query_error == Some(6000) || trans_error == Some(6000),
+    query_error == Some(7500) || trans_error == Some(7500),
     "{:?} {:?}",
     query_error,
     trans_error
@@ -19448,7 +19532,7 @@ fn uidx_a_delete_and_a_read_through_a_unique_index_run_their_program() {
     uidx_run(&mut conn, &t, qid, delete, aborts);
   assert_eq!(state, CommitState::RolledBack);
   assert!(
-    query_error == Some(6000) || trans_error == Some(6000),
+    query_error == Some(7500) || trans_error == Some(7500),
     "{:?} {:?}",
     query_error,
     trans_error

@@ -260,14 +260,16 @@ pub const IC_NDB_ERROR_SCAN_LOCK_TIMEOUT: i32 = 274;
 /// not handed back; temporary (an NDB error).
 pub const IC_NDB_ERROR_SCAN_IDLE: i32 = 296;
 /// The row did not meet the condition of an operation that aborts on
-/// error, which rolls the transaction back (ours, in NDB's range for
-/// programs).
-pub const IC_NDB_ERROR_CONDITION: i32 = 6000;
+/// error, which rolls the transaction back. Ours, and the first of the
+/// block 7500 to 7599 that iClaustron keeps for the codes it has a
+/// data node refuse a row with; no error of NDB's is in it.
+pub const IC_NDB_ERROR_CONDITION: i32 = 7500;
 /// The first of the codes a program's checks may refuse with, the
 /// application's own: `ic_program_refuse_unless` takes a code from this
 /// to `IC_NDB_ERROR_OWN_LAST`, and an operation whose row misses the
-/// check fails with it (NDB's range for programs, after ours).
-pub const IC_NDB_ERROR_OWN_FIRST: i32 = 6001;
+/// check fails with it (NDB's range for programs, 6000 to 6999, all of
+/// it).
+pub const IC_NDB_ERROR_OWN_FIRST: i32 = 6000;
 /// The last of the codes of the application's own.
 pub const IC_NDB_ERROR_OWN_LAST: i32 = 6999;
 /// A program compared a register that was NULL (an NDB error).

@@ -34,9 +34,9 @@
 //! **A program ends** with `ACCEPT`, the row passes, or `REFUSE` with a
 //! code: a scan skips the row on 626, and a key operation fails with
 //! the code. Ours refuse with 626 where a missed condition is not to
-//! abort and with 6000 where it is ([`IC_REFUSE_NO_ROW`],
+//! abort and with 7500 where it is ([`IC_REFUSE_NO_ROW`],
 //! [`IC_REFUSE_CONDITION`]). A program may also refuse with codes of the
-//! application's own, 6001 to 6999, one for each of its checks
+//! application's own, 6000 to 6999, one for each of its checks
 //! ([`IC_REFUSE_OWN_FIRST`], [`IC_REFUSE_OWN_LAST`]).
 //!
 //! **The column section of an interpreted operation** begins with five
@@ -210,14 +210,16 @@ pub const IC_INTERP_REGISTERS: u32 = 8;
 pub const IC_REFUSE_NO_ROW: u16 = 626;
 /// The code a refusal gives where a missed condition is to abort: a key
 /// operation that aborts on error, whose transaction's abort then says
-/// that the condition failed. Ours, the first of the range NDB keeps
-/// for programs' own codes. Verify: chapter 05 §9.4, §9.8.
-pub const IC_REFUSE_CONDITION: u16 = 6000;
+/// that the condition failed. Ours, the first of the block the
+/// library keeps for its refusals, 7500 to 7599
+/// (`ic_port::err::IC_FIRST_REFUSAL`), which no error of NDB's is in.
+/// Verify: chapter 05 §9.4, §9.8.
+pub const IC_REFUSE_CONDITION: u16 = 7500;
 /// The first of the codes an application's program may refuse with by
-/// its own choice: the rest of the range NDB keeps for programs, 6000
-/// being ours. A key operation fails with the code whatever its abort
+/// its own choice: the range NDB keeps for programs, 6000 to 6999, all
+/// of it. A key operation fails with the code whatever its abort
 /// option; a scan would end with it. Verify: chapter 05 §9.4.
-pub const IC_REFUSE_OWN_FIRST: u16 = 6001;
+pub const IC_REFUSE_OWN_FIRST: u16 = 6000;
 /// The last of the codes of an application's own.
 pub const IC_REFUSE_OWN_LAST: u16 = 6999;
 

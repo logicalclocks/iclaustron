@@ -533,18 +533,20 @@
 
 /*
  The row did not meet the condition of an operation that aborts on
- error, which rolls the transaction back (ours, in NDB's range for
- programs).
+ error, which rolls the transaction back. Ours, and the first of the
+ block 7500 to 7599 that iClaustron keeps for the codes it has a
+ data node refuse a row with; no error of NDB's is in it.
  */
-#define IC_NDB_ERROR_CONDITION 6000
+#define IC_NDB_ERROR_CONDITION 7500
 
 /*
  The first of the codes a program's checks may refuse with, the
  application's own: `ic_program_refuse_unless` takes a code from this
  to `IC_NDB_ERROR_OWN_LAST`, and an operation whose row misses the
- check fails with it (NDB's range for programs, after ours).
+ check fails with it (NDB's range for programs, 6000 to 6999, all of
+ it).
  */
-#define IC_NDB_ERROR_OWN_FIRST 6001
+#define IC_NDB_ERROR_OWN_FIRST 6000
 
 /*
  The last of the codes of the application's own.

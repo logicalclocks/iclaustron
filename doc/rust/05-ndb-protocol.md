@@ -1117,7 +1117,7 @@ integration group `uk`, unless marked otherwise:
   Seen live on 26.10.1, the integration group `uidx`: an update, a
   delete and a read of each kind through an index, each with a
   condition, checks, outputs and for the update reads after; a
-  refusal comes back with the program's code, 6000 or one of the
+  refusal comes back with the program's code, 7500 or one of the
   application's own, under both abort options, and a key the index
   does not hold with 626. A program that assigns the indexed column
   moves the row in the index: it is found by the new value and no
@@ -2728,22 +2728,28 @@ Seen: comparisons 1, 2, 4 and 5 with rules 0 and 2 (§9.6).
   reference's default, which advises 626 or a code from 6000 to 6999.
   That range is kept for the programs' own codes; the data nodes define
   none in it.
-- **Ours** (the author, 2026-10-19): the refusal's code says whether a
-  missed filter is to abort: 6000 where it is, 626 where it is not. A
-  scan's filter refuses with 626, so the row is skipped; 6000 would end
+- **Ours** (the author, 2026-10-19; the code 7500 since 2026-12-16,
+  6000 before): the refusal's code says whether a
+  missed filter is to abort: 7500 where it is, 626 where it is not. A
+  scan's filter refuses with 626, so the row is skipped; 7500 would end
   the scan. A key operation's abort option keeps its meaning and its
   defaults (§6.7: writes abort on error, reads ignore errors), and its
-  filter follows it: with abort on error it refuses with 6000, so that
+  filter follows it: with abort on error it refuses with 7500, so that
   the transaction's abort says that the condition failed, not that the
   row was missing; with errors ignored it refuses with 626, and the
   operation fails alone as a row not found. On a key operation the
   code does not decide the abort, the abort option does (§9.8,
-  questions 1–3). Our error table knows 6000 as an error the program
+  questions 1–3). Our error table knows 7500 as an error the program
   raised, permanent: "The row did not meet the operation's condition".
-  The rest of the range, 6001–6999, is left to applications' own
-  exits.
+  The code is not in the range the reference advises, and need not
+  be: the data node gives back whatever 16 bits the `REFUSE` holds,
+  seen live for 7500 on a read, an update, a write and a delete, by
+  primary key and through a unique index, under both abort options.
+  It is the first of a block of our own, 7500 to 7599 (§10), so the
+  whole range 6000–6999 is left to applications' own exits, as the
+  reference leaves it.
 - **The application's** (phase 11.5, 2026-11-23): a program may hold
-  several `REFUSE` words, each with a code of 6001–6999 the application
+  several `REFUSE` words, each with a code of 6000–6999 the application
   chose, one for each of its checks (chapter 04, "Conditions and
   assignments"). A check is compiled as a condition is, its jump going
   to a `REFUSE` of its own; these stand after the rest of the program,
@@ -2999,7 +3005,8 @@ of programs with labels for the jumps, tested against the programs of
    626, so a failed condition reads as "no such row". Shall ours use
    626 too, or a code of 6000–6999 so that an application can tell a
    failed condition from a missing row? Answered 2026-10-19: a code in
-   the 6000 range for key operations; we took 6000 (§9.4).
+   the 6000 range for key operations; we took 6000 (§9.4), and moved
+   to 7500 on 2026-12-16, where these answers say 6000 too.
 2. **What a failed condition does to the transaction (2026-10-19).** A
    key operation that fails takes the transaction with it when its
    abort option is "abort on error", which our writes default to
@@ -3042,6 +3049,29 @@ permanent error, unknown result). Our table keeps code, MySQL code and
 classification (interface data) and carries our own message text.
 `IC_ERROR_SEVERITY_LEVEL` maps from status and `IC_ERROR_CATEGORY` from
 classification.
+
+**Whose a code is** (2026-12-16). The reference keeps a hundred or a
+thousand codes for each block, as the head of its error table has
+them (`ndberror.cpp`): below 1000 and 1200 to 1799 the data node's
+blocks, 4000 to 4899 its client, 5000 the management server, 6000 to
+6999 "user error codes" for a program's own exits with no code of its
+own defined there, 20000 the pushed joins and 21000 the foreign keys.
+Read from the 26.10.1 tree, what else is taken: a data node's reasons
+to stop, 2300 to 2817, 6000 to 6800 and the two 7200 and 7400
+(`ndbd_exit_codes.h`), which are in its log and never an operation's
+error; the management client's own, 1001 to 5001; a MySQL server's,
+1000 to 1888, 3000 to 4169 and 6000 to 6141 to its clients, 10000 to
+about 15700 in its log, and 2000 to 2999 its client library's.
+Nothing but those two reasons to stop is in 7000 to 7999, and nothing
+at all in 8000 to 9999.
+
+Ours are the 7000s. 7000 to 7499 are the errors the library raises
+itself (`ic_port::err`, 7000 to 7166 so far), never 7200 or 7400.
+7500 to 7599 is kept for the codes the library puts in a program for
+the data node to refuse a row with, which come back as NDB errors do
+and are in our NDB error table: 7500, a row that missed its
+condition, is the one there is (§9.4). 6000 to 6999 is the
+application's, all of it.
 
 **Never report more than is known.** The reference's client answers 4009, "cluster
 failure", in states that are not one, such as a single broken link to a

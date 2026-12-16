@@ -47,7 +47,7 @@
 #define EX_COUNTER 420
 
 /* Codes of this example's own, which an application's are from
- * IC_NDB_ERROR_OWN_FIRST to IC_NDB_ERROR_OWN_LAST, 6001 to 6999. */
+ * IC_NDB_ERROR_OWN_FIRST to IC_NDB_ERROR_OWN_LAST, 6000 to 6999. */
 #define EX_NOT_OURS 6001   /* the row's code is not the caller's */
 #define EX_TOO_LITTLE 6002 /* val is less than the amount to take */
 #define EX_BELOW_FIVE 6003 /* refuse_if(val < 5) met */
@@ -260,7 +260,7 @@ static struct found scan_rows(const struct ex *x, const IC_PROGRAM *program,
 
 /* Exercise 1. Checks.
  *
- * A program's one condition says only that the row missed it (6000). A
+ * A program's one condition says only that the row missed it (7500). A
  * check has a code of your own, a program may have several, and the
  * operation fails with the code of the first one its row does not get
  * past. */
@@ -806,7 +806,7 @@ static void through_a_unique_index(const struct ex *x)
            "the row has both the program's val and the update's name");
 
   /* A delete of the row whose code is 420, exercise 5's, only while its
-   * val is still what was read: 15. A missed condition is 6000 where
+   * val is still what was read: 15. A missed condition is 7500 where
    * the operation aborts on error, as a delete does unless told not
    * to. */
   EX_CHECK(ic_apid_query_set_program(x->conn, query, unchanged));
@@ -818,7 +818,7 @@ static void through_a_unique_index(const struct ex *x)
     ended = run_query(x, query, OP_DELETE);
     printf("   by code 420, delete if val is %d: %d\n",
            (int)deletes[n].input, (int)ended);
-    ex_check(ended == deletes[n].expected, "6000, then committed");
+    ex_check(ended == deletes[n].expected, "7500, then committed");
   }
   ex_fill(&key, EX_COUNTER, 0, 0, NULL);
   EX_CHECK(ic_apid_conn_read_committed(x->conn, x->rec,

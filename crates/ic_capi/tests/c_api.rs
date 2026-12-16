@@ -2190,10 +2190,7 @@ fn c_api_programs_filter_scans_guard_updates_and_count() {
     let low = ic_program_input(builder, 1);
     let below = ic_program_compare(builder, IC_CMP_LT, column, high);
     let above = ic_program_compare(builder, IC_CMP_GT, column, low);
-    assert_eq!(
-      ic_program_refuse_unless(builder, below, IC_NDB_ERROR_OWN_FIRST as u32),
-      0
-    );
+    assert_eq!(ic_program_refuse_unless(builder, below, 6001), 0);
     assert_eq!(ic_program_refuse_unless(builder, above, 6002), 0);
     // A check the other way round, which no row gets to: one with a
     // val below input 1 has missed the check before.
@@ -2272,6 +2269,51 @@ fn c_api_programs_filter_scans_guard_updates_and_count() {
       ));
       assert_eq!(seen_sql, Some(after.to_string()), "{}", what);
     }
+
+    // The first code of the application's own is 6000, the first of
+    // the range NDB keeps for applications: a check may refuse with it,
+    // and the update fails with it. The library's own code for a missed
+    // condition is outside that range.
+    assert_eq!(IC_NDB_ERROR_OWN_FIRST, 6000);
+    assert_eq!(IC_NDB_ERROR_CONDITION, 7500);
+    assert_eq!(ic_program_builder_create(table, &mut builder), 0);
+    let column = ic_program_column(builder, val);
+    let high = ic_program_input(builder, 0);
+    let below = ic_program_compare(builder, IC_CMP_LT, column, high);
+    assert_eq!(
+      ic_program_refuse_unless(builder, below, IC_NDB_ERROR_OWN_FIRST as u32),
+      0
+    );
+    let mut first: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_program_builder_finish_no_condition(builder, &mut first);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    ic_program_builder_free(builder);
+    assert_eq!(ic_apid_query_set_program(conn, query, first), 0);
+    assert_eq!(ic_apid_query_set_input(conn, query, 0, 20), 0);
+    for (option, state) in [
+      (IC_IGNORE_ERROR, IC_COMMIT_STATE_COMMITTED),
+      (IC_ABORT_DEFAULT, IC_COMMIT_STATE_ROLLED_BACK),
+    ] {
+      write.abort_option = option;
+      let hint = ic_apid_conn_hint_for_key(conn, table, key_rec, key, len);
+      let mut trans: IcTransId = 0;
+      assert_eq!(
+        ic_apid_conn_start_transaction(conn, hint, table, &mut trans),
+        0
+      );
+      let ret = ic_apid_conn_write_key(conn, query, trans, &write);
+      assert_eq!(ret, 0, "define: {}", message(ret));
+      assert_eq!(ic_apid_conn_commit_transaction(conn, trans), 0);
+      assert_eq!(finish(conn, trans), state, "option {}", option);
+      let query_error = ic_apid_query_error(conn, query);
+      let seen = [query_error, ic_apid_transaction_error(conn, trans)];
+      assert!(seen.contains(&6000), "option {}: {:?}", option, seen);
+      let mut done: IcQueryId = 0;
+      while ic_apid_conn_get_next_executed_query(conn, &mut done) {}
+      assert_eq!(ic_apid_conn_close_transaction(conn, trans), 0);
+    }
+    assert_eq!(ic_apid_query_set_program(conn, query, checks), 0);
+    ic_program_free(first);
     // A program written an instruction at a time, with a loop: val is
     // added 1 to input 0 times, and a negative count refused with 6001.
     let mut steps: *mut IcInstructionBuilder = std::ptr::null_mut();

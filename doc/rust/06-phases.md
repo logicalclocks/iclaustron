@@ -2799,6 +2799,40 @@ unique query, since 9.1, "for later".
   delete on a connection and an update through an executor.
 - Not in it: a write through an index; a row with blob values.
 
+### 11.19 Codes of our own, and 6000 the application's (2026-12-16)
+
+The library took 6000 for a missed condition in 9.1, the first of the
+range the reference keeps for an application's programs, and gave the
+application 6001 to 6999 in 11.5. The reference leaves all of the
+range to the application, so a program brought over had its 6000 to
+renumber, and one code of ours stood among the application's.
+
+- Decided with the author (2026-12-16): a range of iClaustron's own
+  that RonDB uses nowhere. What is taken was read from the 26.10.1
+  tree (chapter 05 §10): the 7000s hold nothing but two of a data
+  node's reasons to stop, 7200 and 7400. So 7000 to 7499 stay the
+  library's own errors, which are 7000 to 7166 and never those two,
+  and 7500 to 7599 is kept for the codes the library puts in a
+  program and a data node gives back.
+- As built: `IC_REFUSE_CONDITION` and C's `IC_NDB_ERROR_CONDITION` are
+  7500; `IC_REFUSE_OWN_FIRST` and `IC_NDB_ERROR_OWN_FIRST` are 6000;
+  `ic_port::err::IC_FIRST_REFUSAL` and `IC_LAST_REFUSAL` name the
+  block, and a test holds `IC_LAST_ERROR` below it. 7500 is in the NDB
+  error table as 6000 was, the application's error, permanent.
+  Wherever an earlier section of this chapter says 6000 for the
+  library's refusal, it is 7500 now, and 6001 to 6999 is 6000 to 6999.
+- Seen first: the data node gives back a code outside 6000 to 6999
+  as it is, on every kind of key operation, by primary key and
+  through a unique index, under both abort options.
+- A program built against an earlier header that compares an error
+  with the number 6000 must compare with `IC_NDB_ERROR_CONDITION`; by
+  name it needs only to be built again, as 1.2.1 asks of every C
+  program.
+- Tests. Unit: the error table and the block; what a check's code may
+  be, 6000 and 6999 taken, 5999 and 7500 refused. Integration,
+  `refuse_a_check_may_say_6000_and_a_missed_condition_says_7500`, and
+  every test of a missed condition, which now expects 7500.
+
 ## Phase 12 — BLOB, TEXT and JSON (about 7 weeks)
 
 Planned with the author on 2026-11-11, from the author's model of how
