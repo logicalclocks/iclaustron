@@ -123,6 +123,7 @@
 
 | Topic | Decision |
 |---|---|
+| The names and the shape of the new program API (was Q22) | as built, seen by the reviewer of the pull request that brought it: the `InstructionBuilder` beside the `ProgramBuilder`, registers by number, `label`/`place`/`jump`, and the names of phases 11.5 to 11.12 (`refuse_unless`, `refuse_with`, `bit_and`, `multiply`, `like`, `jump_if_column`, the memory methods and the rest) |
 | Programs through a unique index | a read, an update and a delete through a unique index take a program and reads after, as the reference's do (chapter 06, 11.18); a write through an index stays refused, as the reference refuses it. A program may assign an indexed column, which the data node keeps in the index; an update's own value for one stays refused (Q12) |
 
 ## Still open
@@ -132,5 +133,4 @@ you object.
 
 | # | Question | Recommendation / how to resolve |
 |---|---|---|
-| Q22 | The second builder (phase 11.6): is `InstructionBuilder`, with registers by number and `label`/`place`/`jump`, the shape and the names wanted, beside the `ProgramBuilder` and not as loops within it? And `refuse_unless` (11.5), `refuse`, `refuse_with`, and the bitwise `bit_and`, `bit_or`, `bit_xor`, `bit_not`, `shift_left`, `shift_right` with their `_integer` forms (11.7), `multiply`, `divide`, `remainder` (11.8), and `like`, `not_like`, `jump_if_like`, `jump_if_not_like` (11.9), `copy`, `jump_if_integer` and the memory methods with `MemoryWidth` (11.10 to 11.12): are those the names? | For the reviewers of the pull request that brings it; as built until they say: a tree of conditions has no way back, so loops went to a builder of their own, which is also where the rest of the data node's instructions can be offered one at a time. A rename later changes the Rust API and the C header. |
 | Q6 | Which non-C/C++ languages get a smoke-test binding (later since 2026-10-20; phase 10 from 2026-10-08, phase 7 before)? | Suggest Python (`ctypes`) and Java (Panama) as the two that matter to RonDB users; Go and Node if cheap. |

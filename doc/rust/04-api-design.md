@@ -1401,8 +1401,8 @@ C follows the Rust API by the ABI's rules below, as the scans' did.
 Asked for after the checks: loops, and more of the data node's
 instructions after them. A condition is a tree and a tree has no way
 back, so loops are not added to the `ProgramBuilder`; a second builder
-stands beside it, told the instructions in the order they run. Not yet
-seen by the author: its names and its shape are Q22.
+stands beside it, told the instructions in the order they run. Its
+names and its shape stand as built (chapter 10, 2026-12-16).
 
 - **`InstructionBuilder::new(&table)`** (`ic_apid::instructions`). It
   writes with the `ProgramWriter` the compiler writes with, which now

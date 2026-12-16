@@ -2388,7 +2388,7 @@ for it (chapter 05 §9.4).
 
 Asked for after 11.5: the reference's programs loop, and use more of
 the data node's instructions than ours write; loops first, the
-instructions after. Not yet seen by the author (Q22).
+instructions after.
 
 - `ProgramWriter` takes jumps backwards once told to
   (`allow_backward`): bit 31 and the distance (chapter 05 §9.4). The
@@ -2423,8 +2423,7 @@ instructions after. Not yet seen by the author (Q22).
 
 ### 11.7 Bitwise values and instructions (2026-11-24)
 
-The first of the instructions after the loops. Not yet seen by the
-author (Q22).
+The first of the instructions after the loops.
 
 - `ProgramWriter` writes `SHIFT_LEFT`, `SHIFT_RIGHT`, `BIT_AND`,
   `BIT_OR`, `BIT_XOR` and `BIT_NOT`, and the five that take the field
@@ -2470,8 +2469,7 @@ author (Q22).
 
 ### 11.8 Products, divisions and what is over (2026-12-01)
 
-What 11.7 left as near and not asked for; asked for since. Not yet
-seen by the author (Q22).
+What 11.7 left as near and not asked for; asked for since.
 
 - `ProgramWriter` writes `MULTIPLY`, `DIVIDE` and `REMAINDER`, and the
   three that take the field (`MathOp`, `math`, `math_imm`; chapter 05
@@ -2511,7 +2509,7 @@ seen by the author (Q22).
 ### 11.9 LIKE and NOT LIKE (2026-12-03)
 
 The third thing asked for with the codes of 11.5 and the bitwise AND
-of 11.7. Not yet seen by the author (Q22).
+of 11.7.
 
 - `ProgramWriter` had the two comparisons, marked for later, and a
   column test that takes any value; nothing new in it.
@@ -2546,7 +2544,7 @@ of 11.7. Not yet seen by the author (Q22).
 ### 11.10 A register copied, and compared with a small integer (2026-12-03)
 
 The first of three phases that give the `InstructionBuilder` what the
-reference API's builder has. Not yet seen by the author (Q22).
+reference API's builder has.
 
 - `ProgramWriter`: `jump_if_imm`, instructions 76 to 81.
 - `InstructionBuilder`: `copy(dest, src)`, which is `add_integer` of
