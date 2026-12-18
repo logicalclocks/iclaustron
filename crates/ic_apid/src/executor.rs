@@ -96,6 +96,7 @@ use crate::index_scan::RangeSet;
 use crate::program;
 use crate::program::Program;
 use crate::program::IC_PROGRAM_INPUTS;
+use crate::program::IC_PROGRAM_OUTPUTS;
 use crate::query;
 use crate::query::AbortOption;
 use crate::query::BatchHint;
@@ -220,18 +221,18 @@ impl OpShape {
   /// A shape of the same records whose operations run `program`, which
   /// must be for its table (`IC_ERROR_BAD_PROGRAM`). Which operations
   /// may run it is checked as each is defined: reads, updates and
-  /// deletes, and only updates one that assigns. A program goes by
-  /// primary key only: a unique shape refuses it, and so does one whose
-  /// attribute record names blob fields, as a BLOB query runs none
+  /// deletes, and only updates one that assigns. A unique shape takes
+  /// one as any other does; a shape whose attribute record names blob
+  /// fields is refused, as a BLOB query runs none
   /// (`IC_ERROR_NOT_SUPPORTED`).
   pub fn with_program(
     &self,
     program: &Arc<Program>,
   ) -> Result<Arc<OpShape>, IcError> {
-    if self.index.is_some() || self.attr_rec.has_blob_fields() {
+    if self.attr_rec.has_blob_fields() {
       return Err(IcError::new(err::IC_ERROR_NOT_SUPPORTED));
     }
-    program::check_program(program, &self.table, true)?;
+    program::check_program(program, &self.table, true, false)?;
     let mut shape = self.copy();
     shape.program = Some(Arc::clone(program));
     Ok(Arc::new(shape))
@@ -240,14 +241,13 @@ impl OpShape {
   /// A shape of the same records whose updates read the columns of
   /// `after_rec` after their program, into each operation's
   /// [`KeyOp::after_row`]. The record must be over the shape's table
-  /// (`IC_ERROR_KEY_RECORD`); a unique shape refuses it, and so does
-  /// one whose attribute record names blob fields
-  /// (`IC_ERROR_NOT_SUPPORTED`).
+  /// (`IC_ERROR_KEY_RECORD`); a shape whose attribute record names
+  /// blob fields is refused (`IC_ERROR_NOT_SUPPORTED`).
   pub fn reading_after(
     &self,
     after_rec: &Record,
   ) -> Result<Arc<OpShape>, IcError> {
-    if self.index.is_some() || self.attr_rec.has_blob_fields() {
+    if self.attr_rec.has_blob_fields() {
       return Err(IcError::new(err::IC_ERROR_NOT_SUPPORTED));
     }
     if !query::over_table(after_rec, &self.table) {
@@ -321,11 +321,16 @@ pub struct KeyOp {
   shape: Arc<OpShape>,
   kind: OpKind,
   abort_option: AbortOption,
+  program_on_insert: bool,
   key_row: Vec<u8>,
   attr_row: Vec<u8>,
   /// Its program's inputs, and what an update read after the program.
   inputs: [i64; IC_PROGRAM_INPUTS as usize],
   after_row: Vec<u8>,
+  /// What its program gave when it last ran, and which outputs, a bit
+  /// each.
+  outputs: [i64; IC_PROGRAM_OUTPUTS as usize],
+  outputs_read: u32,
   error: Option<IcError>,
   error_data: u32,
   result_len: u32,
@@ -356,6 +361,7 @@ impl KeyOp {
       shape: Arc::clone(shape),
       kind,
       abort_option: AbortOption::Default,
+      program_on_insert: false,
       key_row: vec![0; shape.key_rec.row_size() as usize],
       attr_row: vec![0; shape.attr_rec.row_size() as usize],
       inputs: [0; IC_PROGRAM_INPUTS as usize],
@@ -363,6 +369,8 @@ impl KeyOp {
         Some(rec) => vec![0; rec.row_size() as usize],
         None => Vec::new(),
       },
+      outputs: [0; IC_PROGRAM_OUTPUTS as usize],
+      outputs_read: 0,
       error: None,
       error_data: 0,
       result_len: 0,
@@ -405,6 +413,13 @@ impl KeyOp {
   /// rolls it back and a read's fails the read alone.
   pub fn set_abort_option(&mut self, abort_option: AbortOption) {
     self.abort_option = abort_option;
+  }
+
+  /// RonDB: whether a write's program runs on a row the write inserts
+  /// too (`WriteKeyArgs::program_on_insert`); only for a write whose
+  /// shape has a program.
+  pub fn set_program_on_insert(&mut self, on_insert: bool) {
+    self.program_on_insert = on_insert;
   }
 
   /// The key row, laid out by the shape's key record.
@@ -451,8 +466,18 @@ impl KeyOp {
     &self.after_row
   }
 
+  /// Output `output`, 0 to 15, as the shape's program gave it when the
+  /// operation last ran: none before it has, for one that failed, and
+  /// for an output the program does not write.
+  pub fn output(&self, output: u32) -> Option<i64> {
+    if output >= IC_PROGRAM_OUTPUTS || (self.outputs_read >> output) & 1 == 0 {
+      return None;
+    }
+    Some(self.outputs[output as usize])
+  }
+
   /// Why it failed, if it did: 626 for a row that is not there, 630 for
-  /// one that is, 6000 for a row its program refused where that aborts,
+  /// one that is, 7500 for a row its program refused where that aborts,
   /// or the transaction's error when that failed it.
   pub fn error(&self) -> Option<IcError> {
     self.error
@@ -568,6 +593,7 @@ impl KeyOp {
     self.error = None;
     self.error_data = 0;
     self.result_len = 0;
+    self.outputs_read = 0;
     self.query = None;
   }
 }
@@ -1842,6 +1868,7 @@ impl Runner {
           kind,
           abort_option: op.abort_option,
           batch_hint: BatchHint::None,
+          program_on_insert: op.program_on_insert,
           user_ref: flight,
           callback: None,
           binding: position,
@@ -2389,6 +2416,14 @@ impl Runner {
           op.error_data = error_data;
           op.result_len = result_len;
           values_back(&mut self.conn, op, qid);
+          op.outputs_read = 0;
+          if error.is_none() {
+            if let Some(query) = self.conn.query(qid) {
+              let (mask, outputs) = query.outputs_read();
+              op.outputs_read = mask;
+              op.outputs = *outputs;
+            }
+          }
           if op.is_read() && error.is_none() {
             // The row is copied out, so that the query is free at once.
             if let Some(query) = self.conn.query(qid) {
@@ -2580,6 +2615,23 @@ mod tests {
     request.reset_outcome();
     assert_eq!(request.commit_state(), CommitState::Started);
     assert!(request.error().is_none());
+  }
+
+  #[test]
+  fn a_request_run_again_has_none_of_its_last_runs_outputs() {
+    let t = crate::program::test_table();
+    let rec = Record::default_for(&t, None).expect("record");
+    let shape = OpShape::new(&t, &rec, &rec).expect("shape");
+    let mut op = KeyOp::read(&shape, ReadKind::Committed);
+    op.outputs[3] = 7;
+    op.outputs_read = 0b1000;
+    assert_eq!(op.output(3), Some(7));
+    let mut request = Request::new();
+    request.push(op);
+    // As a run begins: one that fails before its query completes must
+    // not show what the run before gave.
+    request.reset_outcome();
+    assert_eq!(request.ops()[0].output(3), None);
   }
 
   #[test]

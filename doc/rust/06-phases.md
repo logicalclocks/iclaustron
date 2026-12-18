@@ -2332,6 +2332,507 @@ the two disagreed; what followed from those places is here too.
   free records of a link gone.
 - Tests: to be run, with the fuzz targets.
 
+### 11.5 Refusal codes of the application's own (2026-11-23)
+
+Asked for by an early application: "Refusal codes of our own, and more
+than one in a program: a hot-path program of ours refuses with 6001 or
+6002 depending on which test failed." Until now a program had one
+condition, whose one `REFUSE` the library stamped with 626 or 6000 as
+the operation's abort option had it, so an application learnt only that
+the row had missed the condition. The reference's programs exit with a
+code wherever they like, any number of times, and keep 6000 to 6999
+for it (chapter 05 §9.4).
+
+- Checks on the builder: `refuse_unless(cond, code)`, any number, each
+  with a code from 6001 to 6999, made in the order given before the
+  condition and the assignments (chapter 04, "Conditions and
+  assignments"; `ic_program_refuse_unless` in C, with
+  `IC_NDB_ERROR_OWN_FIRST` and `IC_NDB_ERROR_OWN_LAST`). The compiler
+  gives each a `REFUSE` of its own after the rest of the program, whose
+  code is kept as the program goes out.
+- The operation fails with the check's code under either abort option;
+  the option alone decides whether its transaction goes with it.
+- A scan refuses a program with checks, on a connection and as a
+  shape: the code would end the scan.
+- The error table classes 6001 to 6999 as the application's program's
+  own, permanent, where they were unknown codes, classed as internal.
+- Tests. Unit: the words of two checks, a check before a condition
+  with each of the operation's codes, the codes refused, the scan's
+  refusal, the class of the range. Integration, the `refuse_` group:
+  an update that misses the first check, the second, both, and neither,
+  aborting on error and ignoring errors, beside a plain update in the
+  same transaction; a row that is not there, still 626; reads and
+  deletes; a scan's and a scan shape's refusal; four updates in one
+  request through an executor, each saying its own, and one that
+  aborts. The C API's program test does the same through the header.
+- After a review the same day: a live test of a check before a
+  condition (the check's code under either abort option, 6000 or 626
+  for the condition, the update where both hold); a program too long is
+  called too long (`IC_ERROR_CONDITION_TOO_COMPLEX`) also where one of
+  its jumps is too far, which said `IC_ERROR_RECORD_SIZE_TOO_BIG`
+  before, with a unit test at the limit; 886, the data node's limit on
+  what a program runs on a row, is in the error table and the user
+  guide (chapter 10, decided 2026-12-11).
+- The `conditional_update` example, in Rust and in C, takes an amount
+  from a row only if it is the caller's and holds enough, and is told
+  6001 or 6002.
+- Not in it: exits on any branch of a program, as the reference's
+  programs have them, and the instructions such programs use besides
+  (the operation's type, the interpreter's outputs); those stay with
+  the full interpreter, below. Three questions it raised are open
+  (chapter 10): whether 6000 is the application's too, checks on a
+  scan, a `refuse_if`, and programs that run past the data node's
+  limit.
+
+### 11.6 Programs written an instruction at a time, with loops (2026-11-24)
+
+Asked for after 11.5: the reference's programs loop, and use more of
+the data node's instructions than ours write; loops first, the
+instructions after.
+
+- `ProgramWriter` takes jumps backwards once told to
+  (`allow_backward`): bit 31 and the distance (chapter 05 §9.4). The
+  compiler of conditions does not tell it, and a jump backwards there
+  is still its own mistake. A jump to itself is refused for all.
+- `InstructionBuilder` (`ic_apid::instructions`; chapter 04,
+  "Instructions"): registers by number, labels, jumps either way on
+  registers, the columns read and written, the inputs, `accept`,
+  `refuse` and `refuse_with`. It gives a `Program`, so nothing changed
+  in queries, scans, shapes or the executor.
+- C: `IC_INSTRUCTION_BUILDER`, `IC_PROGRAM_LABEL`, the
+  `ic_instructions_` functions, `IC_PROGRAM_REGISTERS`,
+  `IC_NDB_ERROR_PROGRAM_NULL_REGISTER` and
+  `IC_NDB_ERROR_PROGRAM_TOO_LONG`.
+- What the data node runs on a row was measured, and the 8000 written
+  in 11.5 from the error's text put right: about 16 000, some
+  instructions for more than one (chapter 05 §9.4). 886's text of ours
+  no longer says a number.
+- Tests. Unit: a jump backwards' word, one too far back, one to
+  itself; a loop's words; the loop run on the model of the
+  interpreter, which now jumps backwards, says the code a program
+  refuses with and ends one that runs too long; what the finish
+  refuses; the length. Integration, the `loop_` group: an update that
+  multiplies by adding, with a NULL, a negative count and its code, a
+  loop that runs too long under each abort option, the count from an
+  input, 3000 turns and 5000; a scan filtered by the loop, and ended
+  by a row whose loop runs too long. The C API's program test writes a
+  loop through the header.
+- Not in it: column tests in this builder, and the instructions the
+  writer does not write. The bitwise ones are next, for both builders
+  (11.7), and the column tests came in 11.13.
+
+### 11.7 Bitwise values and instructions (2026-11-24)
+
+The first of the instructions after the loops.
+
+- `ProgramWriter` writes `SHIFT_LEFT`, `SHIFT_RIGHT`, `BIT_AND`,
+  `BIT_OR`, `BIT_XOR` and `BIT_NOT`, and the five that take the field
+  for their second value (`BitOp`, `bits`, `bits_imm`, `bit_not`;
+  chapter 05 §9.2).
+- `ProgramBuilder`: the values `bit_and`, `bit_or`, `bit_xor`,
+  `bit_not`, `shift_left` and `shift_right`, compiled as sums are.
+- `InstructionBuilder`: the same on registers, each two-valued one
+  with an `_integer` form.
+- C: `ic_program_bit_and` and the like, `ic_instructions_bit_and` and
+  the like, `IC_NDB_ERROR_PROGRAM_SHIFT` (891), which is in the error
+  table.
+- Tests. Unit: the words of each; each value and each instruction on
+  the model of the interpreter, which runs them now; a loop that
+  counts the bits set; a count of bits that is none, at the finish and
+  as the model's 891. Integration, the `bits_` group: each value
+  assigned for a positive and a negative row and a NULL, with
+  integers in the instructions, an unsigned column shifted right, a
+  count of 64 from a row (891), a scan filtered by a mask from an
+  input; the loop that counts bits, and every instruction on
+  registers in one program. The C API's program test builds both kinds
+  through the header.
+- Not in it: multiply, divide and remainder, which are as near and
+  not asked for (11.8 has them).
+- After a review the same day:
+  - a shift is worked out also where its answer is known without it
+    (`is_not_null` of a value never NULL, a comparison with a NULL
+    constant), so a count that is none fails the finish or the
+    operation there too; before, the shift and its input were left
+    out;
+  - a label carries its builder's mark, so another builder's label of
+    the same number is refused, where it was taken for ours;
+  - the user guide says that the count's sign decides a shift right
+    as the value's does, seen live;
+  - the test of 11.5 for a program too long with a jump too far did
+    not tell the two orders apart, since 11 000 checks are found too
+    long while they are compiled; it is now 8000 checks known to hold
+    and 8300 comparisons, which says `IC_ERROR_RECORD_SIZE_TOO_BIG`
+    with the old order;
+  - chapter 08's `cargo test` line for the integration tests has
+    `--test-threads=1`, as the xtask runs them: tests share their
+    tables.
+
+### 11.8 Products, divisions and what is over (2026-12-01)
+
+What 11.7 left as near and not asked for; asked for since.
+
+- `ProgramWriter` writes `MULTIPLY`, `DIVIDE` and `REMAINDER`, and the
+  three that take the field (`MathOp`, `math`, `math_imm`; chapter 05
+  §9.2). A divisor of 0 in the field fails the finish.
+- `ProgramBuilder`: the values `multiply`, `divide` and `remainder`,
+  compiled as the bitwise ones are; an integer that fits the field
+  stands in the instruction, on either side of a product, and a
+  division by an integer of 0 fails the finish.
+- `InstructionBuilder`: the same on registers, each with an `_integer`
+  form.
+- C: `ic_program_multiply`, `_divide`, `_remainder`;
+  `ic_instructions_multiply`, `_divide`, `_remainder` and each with
+  `_integer`; `IC_NDB_ERROR_PROGRAM_OVERFLOW` (854) and
+  `IC_NDB_ERROR_PROGRAM_DIVISOR` (887), both in the error table now.
+- A sum can fail too: the data node says 854 of one that does not fit
+  64 bits, seen live. So `add` and `subtract` are values that can
+  fail, as a product and a division are, and are worked out where
+  their answer is known without them; 11.7's review had them left
+  out. The model of the interpreter says 854 of them.
+- Tests. Unit: the words of each; each value and each instruction on
+  the model, with a divisor of 0 (887), what does not fit (854) and an
+  integer of 0 at the finish; a division, a product and a sum whose
+  answer is not needed. Integration, the `math_` group: each value
+  assigned for a positive and a negative row and a NULL, with integers
+  in the instructions; an unsigned column halved and what is over of
+  it; an unsigned value with a signed one below 0; the greatest
+  unsigned value doubled and the least signed one divided by −1 and
+  less 1 (854), a sum of two registers and each `_integer` form that
+  does not fit; a divisor of 0 from a row and from an input (887);
+  both codes on an operation that ignores errors, whose transaction
+  commits with the row as it was; a
+  scan filtered by what is over, and ended by a divisor of 0; a loop
+  that adds a number's digits, and every instruction on registers in
+  one program. The C API's program test builds both kinds through the
+  header.
+
+### 11.9 LIKE and NOT LIKE (2026-12-03)
+
+The third thing asked for with the codes of 11.5 and the bitwise AND
+of 11.7.
+
+- `ProgramWriter` had the two comparisons, marked for later, and a
+  column test that takes any value; nothing new in it.
+- `ProgramBuilder`: the conditions `like(a, pattern)` and
+  `not_like(a, pattern)`, each one column test with the pattern bare
+  (chapter 05 §9.3). The column is of characters or of bytes, the
+  pattern not empty.
+- `InstructionBuilder`: `jump_if_like(column, pattern, to)` and
+  `jump_if_not_like`, its first tests of a column; a NULL goes on.
+- C: `ic_program_like`, `ic_program_not_like`,
+  `ic_instructions_jump_if_like`, `ic_instructions_jump_if_not_like`.
+- Tests. Unit: MySQL's words for `name LIKE 'r1%'` (chapter 05 §9.6),
+  NOT LIKE, the two in an OR, and by instructions, with a column on
+  disk; a column of
+  integers, a value that is no column, no pattern and one too long at
+  the finish. The model of the interpreter has no characters and runs
+  none of them. Integration, the `like_` group: thirty-five patterns over a
+  `VARCHAR`, a `CHAR`, a `VARBINARY`, a long `VARCHAR`, a `BINARY`, a
+  long `VARBINARY`, the collation a table has when none is named
+  (`utf8mb4_0900_ai_ci`) and a latin1 column with a pattern in
+  latin1, one ending in the escape character among them, each as LIKE
+  and as NOT LIKE, by both builders, on a scan, the rows compared with
+  those MySQL finds: `%`, `_`, each escaped, a character of two bytes,
+  a collation without case or accents, a `CHAR`'s spaces, NULLs and
+  empty values; a LIKE with AND, OR, NOT and IS NULL; an update guarded
+  by a LIKE and checked by one with a code, and by instructions with a
+  code for a NULL. The C API's program test scans with both.
+- Not in it: an escape character of the caller's choosing, which the
+  data node does not take; an empty pattern; the other column tests in
+  the `InstructionBuilder`.
+
+### 11.10 A register copied, and compared with a small integer (2026-12-03)
+
+The first of three phases that give the `InstructionBuilder` what the
+reference API's builder has.
+
+- `ProgramWriter`: `jump_if_imm`, instructions 76 to 81.
+- `InstructionBuilder`: `copy(dest, src)`, which is `add_integer` of
+  0 as the reference has it, and `jump_if_integer(cmp, reg, value,
+  to)`, the integer 0 to 63.
+- C: `ic_instructions_copy`, `ic_instructions_jump_if_integer`.
+- Tests. Unit: the words; each comparison on the model, a NULL, an
+  integer of 64 at the finish. Integration, `reg_`: a copy of a
+  value, a NULL and an unsigned value; sixteen comparisons, signed
+  and unsigned; a NULL (878).
+
+### 11.11 Memory read (2026-12-03)
+
+- `ProgramWriter`: 47 to 56, 59, 60, 62, 113 to 120, 124 and 125
+  (`MemWidth`; chapter 05 §9.2).
+- `InstructionBuilder`: `read_column_to_memory`, `read_column_part`,
+  `load`, `load_at`, `store`, `store_at`, `store_register`,
+  `copy_to_memory`, `zero_memory`, `load_size`, `store_size`, the
+  widths a `MemoryWidth`.
+- C: a function for each, `IC_MEMORY_*`, `IC_PROGRAM_MEMORY`, and the
+  codes 875 and 877, in the error table now.
+- The model of the interpreter has a memory, and says of each
+  register whether it is unsigned; it does not read a column into
+  memory, having no bytes for one.
+- Tests. Unit: the words; every width loaded and stored, by a place in
+  the instruction and in a register; the register's kind (878); a
+  length; zeroing; places past the end (877); the builder's checks.
+  Integration, `mem_`: the size of five kinds of column read whole,
+  empty and NULL; their bytes by every width; parts, at the start,
+  within, over the end and past it; bytes copied, zeroed, stored and
+  loaded; the kinds; places that are none; a scan filtered by a byte;
+  a loop that adds a column's bytes.
+- Found: a part of a column with length bytes is read from the
+  column's first byte (chapter 05 §9.2). The test says so when it
+  sees it, and when it no longer does.
+
+### 11.12 Memory written to columns (2026-12-03)
+
+- `ProgramWriter`: 57, 58 and 122.
+- `InstructionBuilder`: `write_column_from_memory`,
+  `append_column_from_memory`, `write_column_part`.
+- C: a function for each, and the codes 829, 841, 842 and 843.
+- Tests. Unit: the words; that each makes the program one that
+  writes, and a column on disk one that reads the disk. Integration,
+  `mem_`: a column of one length byte, of two, of a fixed size and an
+  integer written whole; to its last byte, and one more (842); made
+  NULL; copied from another; an append to each kind of length, twice,
+  to the column's last byte, to a column of a fixed size (841), of
+  nothing (843), to a NULL (829); a part written over the start and
+  over the end. The C API's program test reads, stores, appends and
+  writes a part through the header.
+- Found, twice, by a test that stopped both data nodes of the
+  cluster: an append past the column's size is taken, and a part
+  written into a NULL column stops the commit (chapter 05 §9.2;
+  chapter 10, decided 2026-12-11).
+  Neither is tried any more, and the user guide warns of both.
+- Not in it: the reference API's conversions between numbers and
+  text, its searches and its sort.
+
+### 11.13 Columns compared by instructions (2026-12-03)
+
+What the `InstructionBuilder` lacked beside the other builder: a
+comparison of a column no register holds, a string, a decimal, a
+date. The instructions were the `ProgramWriter`'s already (23, 24, 25
+and 27), and the other builder's conditions are made of them.
+
+- `InstructionBuilder`: `jump_if_column(cmp, column, rec, row, to)`,
+  `jump_if_columns(cmp, a, b, to)`, `jump_if_column_null`,
+  `jump_if_column_value`. A NULL goes on.
+- `program.rs`: the value of a record's row and the test of one type
+  are functions both builders use.
+- C: `ic_instructions_jump_if_column`, `_jump_if_columns`,
+  `_jump_if_column_null`, `_jump_if_column_value`.
+- Tests. Unit: the words; each comparison on the model, below, the
+  same and above, with a value and with a column; a NULL on either
+  side; a loop with one in it; a column on disk; what the finish
+  refuses. Integration, `col_`: a scan by each of the six comparisons
+  of INT, TINYINT, BIGINT UNSIGNED, VARCHAR by a collation, CHAR,
+  VARBINARY, DECIMAL, DATE, DOUBLE and a VARCHAR of two length bytes
+  with a row's value, the rows MySQL finds, and the other builder's
+  condition the same; two columns; NULL and not; three tests in one
+  program; an update whose loop compares a string on each turn. The C
+  API's program test compares through the header.
+- Not in it: a column compared with a parameter (the reference's
+  `branch_col_eq_param`, which its pushed joins fill and an
+  application does not), and the tests of a column's bits against a
+  mask (11.14).
+
+### 11.14 The bits of a BIT column (2026-12-03)
+
+The reference's four tests of a BIT column against a mask, in both
+builders. The data node has them for BIT alone; an integer column's
+bits go through a register, there as here.
+
+- `ProgramWriter`: comparisons 8 to 11 of the column test.
+- `ProgramBuilder`: `bit_test(test, a, mask)`, a condition, `BitTest`
+  its four tests; `not` and the NULL rule as for a LIKE.
+- `InstructionBuilder`: `jump_if_bits(test, column, rec, row, to)`.
+- C: `ic_program_bit_test`, `ic_instructions_jump_if_bits`,
+  `IC_BITS_ALL_SET`, `_NOT_ALL_SET`, `_NONE_SET`, `_ANY_SET`.
+- Tests. Unit: the words, bit 15 among them; each test and NOT of it
+  on the model, with all, some and none of the mask and a NULL; a
+  NULL mask; an OR with `is_null`; the bits past the column's last
+  put out; what the finish refuses. The tests' table has a BIT(12)
+  for it. Integration, `bit_`: BIT(5), BIT(33), BIT(40) and BIT(64),
+  each row's value a mask in turn, the four tests by an instruction,
+  as a condition and under NOT, the rows MySQL finds; a test joined
+  with another term and with a NULL told apart, in both builders. The
+  C API's program test tests bits through the header.
+
+### 11.15 A fragment's last row (2026-12-03)
+
+The reference's `interpret_exit_last_row`: a row passed as the last
+of its fragment, which the scan reads no further. The writer had the
+word; no builder offered it.
+
+- `InstructionBuilder`: `accept_last()`, an ending.
+- `ProgramBuilder`: `stop_after(cond)`, one for a program, tested
+  where the program would accept: an `ACCEPT_LAST` the condition jumps
+  over where it is false or unknown. The reference's scan filter has
+  no such thing.
+- `Program::stops()`; a continuous scan refuses such a program when it
+  is started (`IC_ERROR_NOT_SUPPORTED`), since RonDB 26.10 aborts the
+  data node on one (chapter 05 §9.4).
+- C: `ic_instructions_accept_last`, `ic_program_stop_after`,
+  `ic_program_stops`.
+- Tests. Unit: the words of both builders; the condition tested only
+  once the row has passed; one that is always unknown; a second
+  refused. Integration, `last_`: a table of one partition and one of
+  as many as the cluster gives, 200 rows each; a table scan as a
+  committed read and under shared and exclusive locks, by both
+  builders, no more last rows than fragments and no row after a
+  fragment's last; the primary key's ordered index, every id below
+  the first to stop and then one for each fragment; a row the filter
+  refuses stopping nothing; a NULL stopping nothing; the continuous
+  scan refused; a key read and a key update taking the word as an
+  `ACCEPT`. The C API's program test stops a scan through the header.
+- Not in it: stopping the whole scan at one row, which the data node
+  does not do; the application counts the rows and closes the scan.
+
+### 11.16 Outputs (2026-12-03)
+
+The reference's `write_interpreter_output` and its pseudo columns for
+reading the outputs: a program gives up to 16 numbers back to the
+operation that ran it, a key operation or each row of a scan.
+
+- `ProgramWriter`: `write_output` (123), `output_reads_into`,
+  `split_outputs`.
+- `ProgramBuilder`: `output(n, value)`, worked out before the
+  assignments. `InstructionBuilder`: `write_output(n, reg)`.
+  `Program::outputs()`.
+- An operation with such a program reads every output it writes, in
+  front of its row: a read and a scan among their reads, an update and
+  a delete after the program. `ApidQuery::output`, `KeyOp::output`,
+  `ApidConnection::scan_output`, `ScanReader::output`.
+- C: `ic_program_output`, `ic_instructions_write_output`,
+  `ic_program_outputs`, `ic_apid_query_output`, `ic_apid_scan_output`,
+  `ic_request_output`, `ic_scan_reader_output`,
+  `IC_NDB_ERROR_PROGRAM_OUTPUT`.
+- Tests. Unit: the word, the reads and the split; both builders'
+  words, the outputs before the assignments, what the finish refuses.
+  Integration, `out_`: a key read by both builders, with an input and
+  a negative value; a row the program refuses; an update with and
+  without reads after; a delete; 946 and 878; a table scan in small
+  batches, an ordered index scan, ranges with their numbers, a scan
+  ended by 946; a reader unordered, ordered and continuous; key
+  operations of a request. The C API's program test reads outputs of
+  an update and of a scan through the header.
+- Not in it: choosing which outputs an operation reads, which the
+  reference's application does by naming the pseudo columns; ours
+  reads all the program writes. Outputs on a takeover, which runs no
+  program (through a unique index since 11.18).
+
+### 11.17 Programs on a write (2026-12-04)
+
+The reference's interpreted write and its `OO_INTERPRETED_INSERT`: a
+write runs a program on the row it finds and, where it asks, on the
+row it inserts. A plain insert takes no program there either.
+
+- `ProgramWriter`: `load_op_type` (61). `KeyOpFlags::program_on_insert`,
+  bit 27 of the request.
+- A write is allowed what an update is: a program with a condition,
+  assignments, outputs, and reads after. Its values go after the
+  program with their key columns. `WriteKeyArgs::program_on_insert`,
+  `KeyOp::set_program_on_insert`, for a write with a program only.
+- `InstructionBuilder`: `load_op_type(reg)`. `ProgramBuilder`:
+  `inserts()`; `assign_if` on a column more than once.
+  `IC_OP_TYPE_INSERT`, `IC_OP_TYPE_UPDATE`.
+- A write that inserted without its program brings no row back: no
+  outputs, nothing read after, and no error.
+- C: `program_on_insert` of `IC_WRITE_KEY_ARGS`,
+  `ic_request_set_program_on_insert`, `ic_instructions_load_op_type`,
+  `ic_program_inserts`, `IC_OP_TYPE_INSERT`, `IC_OP_TYPE_UPDATE`.
+- Tests. Unit: the instruction's word and the request's bit; both
+  builders; a write's section with its key columns; a column assigned
+  under two conditions. Integration, `wr_`: a write on a row that is
+  there, with reads after, a refusal and a condition; on a row that
+  is not, without the flag (inserted, the program left out, nothing
+  read back) and with it (the type, a default and a NULL read, outputs
+  and reads after, a refusal that leaves no row); both builders; what
+  the define refuses; a request's operations through an executor. The
+  C API has a test of its own for the same through the header.
+- After the review (2026-12-04): a write without `program_on_insert`
+  refuses a program with constants written after it, which an insert
+  would take with the program left out. A key operation's code leaves
+  out the condition `stop_after` gave (11.15), which could fail it;
+  `Program::key_code_into`. Outputs (11.16) are an operation's only
+  once its whole row is read, and a request run again shows none of
+  its last run's. A `Label` (11.5) carries its builder's 64-bit
+  identity beside the 16-bit mark, which builders share after
+  65 534 of them; the C API's number keeps the mark alone.
+- `refuse_if(cond, code)` (2026-12-11, was Q20): a check of 11.5 that
+  refuses where its condition is true, its jump taken on true where
+  `refuse_unless` takes it on not true; `ic_program_refuse_if` in C.
+  A row whose condition is unknown passes it, seen on a NULL column
+  on the cluster.
+- Not in it: a program on a write through a unique index, which the
+  reference refuses too, or of a row with blob values, which runs no
+  program. The instructions that work in memory were left untested on
+  a new row's columns then, and tried on 2026-12-16: the reads and a
+  whole column written work there, an append is refused by the data
+  node with 888, and a part written was left alone, since a new row's
+  column is mostly NULL and that write to a NULL column stops the
+  data nodes (chapter 05 §9.6, the integration test
+  `wr_memory_instructions_work_on_the_row_a_write_inserts`).
+
+### 11.18 Programs through a unique index (2026-12-16)
+
+The reference's interpreted update and delete through a unique index,
+and with its record interface a read: ours refused every program on a
+unique query, since 9.1, "for later".
+
+- Decided with the author (2026-12-16): as the reference has it, an
+  update and a delete; a read with them, which its record interface
+  takes; a write stays refused, which it refuses.
+- As built: the refusal is taken out of the definition of an operation
+  and out of `OpShape::with_program` and `reading_after`; nothing else
+  changed, since the request through an index already took the
+  interpreted section a key request has, and the coordinator passes
+  the flags word and the section on to the operation on the table
+  (chapter 05 §6.8). Reads after an update go with it, with a program
+  or without.
+- A program that assigns an indexed column is taken, where an update's
+  own value for one is refused (6.5, Q12): the data node makes the
+  assignment and keeps the index, seen live.
+- Tests. Integration, `uidx_`: an update through an index with checks,
+  an output and reads after, under both abort options, a NULL, a key
+  not there, a condition, and a write refused; a read of each kind and
+  a delete with a condition and an output; an executor's request of
+  updates and a delete; a program that moves the row in the index, and
+  893 for a value taken. The C API has a test of an update and a
+  delete on a connection and an update through an executor.
+- Not in it: a write through an index; a row with blob values.
+
+### 11.19 Codes of our own, and 6000 the application's (2026-12-16)
+
+The library took 6000 for a missed condition in 9.1, the first of the
+range the reference keeps for an application's programs, and gave the
+application 6001 to 6999 in 11.5. The reference leaves all of the
+range to the application, so a program brought over had its 6000 to
+renumber, and one code of ours stood among the application's.
+
+- Decided with the author (2026-12-16): a range of iClaustron's own
+  that RonDB uses nowhere. What is taken was read from the 26.10.1
+  tree (chapter 05 §10): the 7000s hold nothing but two of a data
+  node's reasons to stop, 7200 and 7400. So 7000 to 7499 stay the
+  library's own errors, which are 7000 to 7166 and never those two,
+  and 7500 to 7599 is kept for the codes the library puts in a
+  program and a data node gives back.
+- As built: `IC_REFUSE_CONDITION` and C's `IC_NDB_ERROR_CONDITION` are
+  7500; `IC_REFUSE_OWN_FIRST` and `IC_NDB_ERROR_OWN_FIRST` are 6000;
+  `ic_port::err::IC_FIRST_REFUSAL` and `IC_LAST_REFUSAL` name the
+  block, and a test holds `IC_LAST_ERROR` below it. 7500 is in the NDB
+  error table as 6000 was, the application's error, permanent.
+  Wherever an earlier section of this chapter says 6000 for the
+  library's refusal, it is 7500 now, and 6001 to 6999 is 6000 to 6999.
+- Seen first: the data node gives back a code outside 6000 to 6999
+  as it is, on every kind of key operation, by primary key and
+  through a unique index, under both abort options.
+- A program built against an earlier header that compares an error
+  with the number 6000 must compare with `IC_NDB_ERROR_CONDITION`; by
+  name it needs only to be built again, as 1.2.1 asks of every C
+  program.
+- Tests. Unit: the error table and the block; what a check's code may
+  be, 6000 and 6999 taken, 5999 and 7500 refused. Integration,
+  `refuse_a_check_may_say_6000_and_a_missed_condition_says_7500`, and
+  every test of a missed condition, which now expects 7500.
+
 ## Phase 12 — BLOB, TEXT and JSON (about 7 weeks)
 
 Planned with the author on 2026-11-11, from the author's model of how

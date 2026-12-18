@@ -35,8 +35,9 @@
  * Handles. IC_APID_GLOBAL, IC_APID_CONNECTION, IC_TABLE_DEF,
  * IC_INDEX_DEF, IC_RECORD, IC_APID_EXECUTOR, IC_APID_SUBMITTER,
  * IC_OP_SHAPE, IC_REQUEST, IC_SCAN_SHAPE, IC_SCAN_READER,
- * IC_PROGRAM_BUILDER, IC_PROGRAM and IC_BLOB_VALUES are made by one
- * function and given back to their _free; the caller owns each until
+ * IC_PROGRAM_BUILDER, IC_INSTRUCTION_BUILDER, IC_PROGRAM and
+ * IC_BLOB_VALUES are made by one function and given back to their
+ * _free; the caller owns each until
  * then. A connection, and an executor, is freed before its global; a
  * table, index or record handle may outlive the connection that made
  * it, a query or scan keeps what it needs of its records, a request or
@@ -51,7 +52,8 @@
  * back, is refused with an error or passed over, never taken for
  * another: a later query, transaction, scan or batch always has an id
  * of its own. A program's values (IC_PROGRAM_VALUE) and conditions
- * (IC_PROGRAM_COND) are ids in their builder.
+ * (IC_PROGRAM_COND) are ids in their builder, and its labels
+ * (IC_PROGRAM_LABEL) numbers in theirs.
  *
  * Rows. A query owns its rows: ic_apid_query_key_row() and
  * ic_apid_query_attr_row() give pointers valid until the query is
@@ -531,10 +533,91 @@
 
 /*
  The row did not meet the condition of an operation that aborts on
- error, which rolls the transaction back (ours, in NDB's range for
- programs).
+ error, which rolls the transaction back. Ours, and the first of the
+ block 7500 to 7599 that iClaustron keeps for the codes it has a
+ data node refuse a row with; no error of NDB's is in it.
  */
-#define IC_NDB_ERROR_CONDITION 6000
+#define IC_NDB_ERROR_CONDITION 7500
+
+/*
+ The first of the codes a program's checks may refuse with, the
+ application's own: `ic_program_refuse_unless` takes a code from this
+ to `IC_NDB_ERROR_OWN_LAST`, and an operation whose row misses the
+ check fails with it (NDB's range for programs, 6000 to 6999, all of
+ it).
+ */
+#define IC_NDB_ERROR_OWN_FIRST 6000
+
+/*
+ The last of the codes of the application's own.
+ */
+#define IC_NDB_ERROR_OWN_LAST 6999
+
+/*
+ A program compared a register that was NULL (an NDB error).
+ */
+#define IC_NDB_ERROR_PROGRAM_NULL_REGISTER 878
+
+/*
+ An operation read an output its program had not written on the way
+ it took through it (an NDB error).
+ */
+#define IC_NDB_ERROR_PROGRAM_OUTPUT 946
+
+/*
+ A program ran too long on a row, as a loop that does not end does,
+ and the data node ended it (an NDB error).
+ */
+#define IC_NDB_ERROR_PROGRAM_TOO_LONG 886
+
+/*
+ A program shifted by a count of bits that is not 0 to 63 (an NDB
+ error).
+ */
+#define IC_NDB_ERROR_PROGRAM_SHIFT 891
+
+/*
+ A program worked out a number that does not fit 64 bits (an NDB
+ error).
+ */
+#define IC_NDB_ERROR_PROGRAM_OVERFLOW 854
+
+/*
+ A program divided by 0 (an NDB error).
+ */
+#define IC_NDB_ERROR_PROGRAM_DIVISOR 887
+
+/*
+ A program named a place that is not in its memory (an NDB error).
+ */
+#define IC_NDB_ERROR_PROGRAM_PLACE 877
+
+/*
+ A program read or wrote a part of no bytes, or of too many (an NDB
+ error).
+ */
+#define IC_NDB_ERROR_PROGRAM_PART 875
+
+/*
+ A program appended to a column of a fixed size (an NDB error).
+ */
+#define IC_NDB_ERROR_PROGRAM_FIXED 841
+
+/*
+ A program wrote more bytes than the column holds (an NDB error).
+ */
+#define IC_NDB_ERROR_PROGRAM_TOO_BIG 842
+
+/*
+ A program appended nothing to a column (an NDB error).
+ */
+#define IC_NDB_ERROR_PROGRAM_NOTHING 843
+
+/*
+ A program appended to a column that is NULL, or its bytes are no
+ value of the column (an NDB error).
+ */
+#define IC_NDB_ERROR_PROGRAM_BYTES 829
 
 /*
  A text that is not a connectstring.
@@ -761,9 +844,72 @@
 #define IC_CMP_GE 5
 
 /*
+ Every bit of the mask is set in the column, in a program's test of
+ a BIT column's bits.
+ */
+#define IC_BITS_ALL_SET 0
+
+/*
+ Some bit of the mask is not set in the column.
+ */
+#define IC_BITS_NOT_ALL_SET 1
+
+/*
+ No bit of the mask is set in the column.
+ */
+#define IC_BITS_NONE_SET 2
+
+/*
+ Some bit of the mask is set in the column.
+ */
+#define IC_BITS_ANY_SET 3
+
+/*
  The inputs an operation gives its program, numbered from 0.
  */
 #define IC_PROGRAM_INPUTS 16
+
+/*
+ What `ic_instructions_load_op_type` gives where the row was there.
+ */
+#define IC_OP_TYPE_UPDATE 1
+
+/*
+ What `ic_instructions_load_op_type` gives where the row is new.
+ */
+#define IC_OP_TYPE_INSERT 2
+
+/*
+ The registers a program written an instruction at a time has,
+ numbered from 0.
+ */
+#define IC_PROGRAM_REGISTERS 8
+
+/*
+ The bytes of memory a program written an instruction at a time
+ has, numbered from 0.
+ */
+#define IC_PROGRAM_MEMORY 65536
+
+/*
+ One byte of memory, unsigned, to or from a register.
+ */
+#define IC_MEMORY_U8 0
+
+/*
+ Two bytes of memory, unsigned, the low one first.
+ */
+#define IC_MEMORY_U16 1
+
+/*
+ Four bytes of memory, unsigned.
+ */
+#define IC_MEMORY_U32 2
+
+/*
+ Eight bytes of memory, signed.
+ */
+#define IC_MEMORY_I64 3
 
 /*
  A value or condition a builder could not make, from a null builder or
@@ -804,6 +950,12 @@ typedef struct IC_BLOB_VALUES IC_BLOB_VALUES;
  A unique index's description (`IC_INDEX_DEF`). Opaque.
  */
 typedef struct IC_INDEX_DEF IC_INDEX_DEF;
+
+/*
+ A program being written an instruction at a time over a table, its
+ labels named by numbers in it (`IC_INSTRUCTION_BUILDER`). Opaque.
+ */
+typedef struct IC_INSTRUCTION_BUILDER IC_INSTRUCTION_BUILDER;
 
 /*
  The shape of a key operation: a table, or a unique index of it, and
@@ -1045,6 +1197,15 @@ typedef struct {
    One of the `IC_BATCH_HINT_*` values.
    */
   uint32_t batch_hint;
+  /*
+   RonDB: not 0 for a write whose program runs on a row the write
+   inserts too, filled with its columns' defaults first; with 0, the
+   default, only the values are written there and the program is left
+   out. Only for `IC_WRITE_KIND_WRITE` with a program. A write whose
+   program always assigns a constant (`ic_program_assign`) must set
+   it: such a constant is written with the values, program or none.
+   */
+  uint32_t program_on_insert;
   /*
    Called when the query completes, or NULL for the executed list:
    an `IC_APID_CALLBACK`.
@@ -1303,6 +1464,11 @@ typedef uint32_t IC_PROGRAM_VALUE;
  A condition's id in its program builder (`IC_PROGRAM_COND`).
  */
 typedef uint32_t IC_PROGRAM_COND;
+
+/*
+ A label's number in its instruction builder (`IC_PROGRAM_LABEL`).
+ */
+typedef uint32_t IC_PROGRAM_LABEL;
 
 /*
  What is called when a query completes (`IC_APID_CALLBACK`): on the
@@ -2669,6 +2835,22 @@ int32_t ic_apid_conn_add_scan_range(IC_APID_CONNECTION *conn,
 uint32_t ic_apid_scan_range_no(IC_APID_CONNECTION *conn, IC_SCAN_ID scan);
 
 /*
+ Output `output`, 0 to 15, as the scan's program gave it for the row
+ last read, into `value`. False, with `value` untouched, for an
+ output the program of the run does not write, before a row is read,
+ and for an id that names no scan.
+
+ # Safety
+
+ `conn` is a connection handle not yet freed; a non-null `value`
+ points to a writable `int64_t`.
+ */
+bool ic_apid_scan_output(IC_APID_CONNECTION *conn,
+                         IC_SCAN_ID scan,
+                         uint32_t output,
+                         int64_t *value);
+
+/*
  Free a scan that is not running.
 
  Errors: `IC_ERROR_SCAN_ACTIVE` while it runs; `IC_ERROR_NO_SUCH_FIELD`
@@ -3252,6 +3434,24 @@ int32_t ic_request_set_abort_option(IC_REQUEST *request,
                                     uint32_t abort_option);
 
 /*
+ RonDB: whether operation `op`, a write, runs its program on a row
+ it inserts too (not 0), filled with its columns' defaults first, or
+ only where the row is there (0, the default). Only for a write whose
+ shape has a program: any other fails as it runs, with
+ `IC_ERROR_NOT_SUPPORTED`.
+
+ Errors: `IC_ERROR_NO_SUCH_FIELD` for an `op` the request does not
+ have.
+
+ # Safety
+
+ `request` is a request handle not yet freed, not being run.
+ */
+int32_t ic_request_set_program_on_insert(IC_REQUEST *request,
+                                         uint32_t op,
+                                         uint32_t on_insert);
+
+/*
  Where the request's transaction starts: the hint's node or
  partition, or with NULL, the default, by the first operation's key.
  A partition is of the first operation's table, or of its index's own
@@ -3693,6 +3893,21 @@ int32_t ic_scan_reader_add_range(IC_SCAN_READER *reader,
 uint32_t ic_scan_reader_range_no(const IC_SCAN_READER *reader);
 
 /*
+ Output `output`, 0 to 15, as the reader's shape's program gave it
+ for the row last read, into `value`. False, with `value` untouched,
+ for an output the program does not write, before a row of the run
+ is read, and for a null reader.
+
+ # Safety
+
+ A non-null `reader` is a reader handle not yet freed; a non-null
+ `value` points to a writable `int64_t`.
+ */
+bool ic_scan_reader_output(const IC_SCAN_READER *reader,
+                           uint32_t output,
+                           int64_t *value);
+
+/*
  Rows read in the reader's run so far; 0 for a null reader.
 
  # Safety
@@ -3832,6 +4047,113 @@ IC_PROGRAM_VALUE ic_program_subtract(IC_PROGRAM_BUILDER *builder,
                                      IC_PROGRAM_VALUE b);
 
 /*
+ `a × b`, NULL if either is. A product that does not fit 64 bits
+ fails the operation (`IC_NDB_ERROR_PROGRAM_OVERFLOW`).
+
+ # Safety
+
+ As `ic_program_column`.
+ */
+IC_PROGRAM_VALUE ic_program_multiply(IC_PROGRAM_BUILDER *builder,
+                                     IC_PROGRAM_VALUE a,
+                                     IC_PROGRAM_VALUE b);
+
+/*
+ `a ÷ b`, what is over dropped, NULL if either is. A divisor of 0
+ fails the finish where it is an integer (`IC_ERROR_BAD_PROGRAM`),
+ and the operation where it is a value
+ (`IC_NDB_ERROR_PROGRAM_DIVISOR`).
+
+ # Safety
+
+ As `ic_program_column`.
+ */
+IC_PROGRAM_VALUE ic_program_divide(IC_PROGRAM_BUILDER *builder,
+                                   IC_PROGRAM_VALUE a,
+                                   IC_PROGRAM_VALUE b);
+
+/*
+ What is over of `a ÷ b`, with `a`'s sign, NULL if either is. A
+ divisor of 0 fails as `ic_program_divide`'s does.
+
+ # Safety
+
+ As `ic_program_column`.
+ */
+IC_PROGRAM_VALUE ic_program_remainder(IC_PROGRAM_BUILDER *builder,
+                                      IC_PROGRAM_VALUE a,
+                                      IC_PROGRAM_VALUE b);
+
+/*
+ `a AND b`, bit by bit, NULL if either is.
+
+ # Safety
+
+ As `ic_program_column`.
+ */
+IC_PROGRAM_VALUE ic_program_bit_and(IC_PROGRAM_BUILDER *builder,
+                                    IC_PROGRAM_VALUE a,
+                                    IC_PROGRAM_VALUE b);
+
+/*
+ `a OR b`, bit by bit, NULL if either is.
+
+ # Safety
+
+ As `ic_program_column`.
+ */
+IC_PROGRAM_VALUE ic_program_bit_or(IC_PROGRAM_BUILDER *builder,
+                                   IC_PROGRAM_VALUE a,
+                                   IC_PROGRAM_VALUE b);
+
+/*
+ `a XOR b`, bit by bit, NULL if either is.
+
+ # Safety
+
+ As `ic_program_column`.
+ */
+IC_PROGRAM_VALUE ic_program_bit_xor(IC_PROGRAM_BUILDER *builder,
+                                    IC_PROGRAM_VALUE a,
+                                    IC_PROGRAM_VALUE b);
+
+/*
+ `a` shifted left by `count` bits, 0 to 63, NULL if either is. An
+ integer beyond fails the finish (`IC_ERROR_BAD_PROGRAM`), a value
+ beyond the operation (`IC_NDB_ERROR_PROGRAM_SHIFT`).
+
+ # Safety
+
+ As `ic_program_column`.
+ */
+IC_PROGRAM_VALUE ic_program_shift_left(IC_PROGRAM_BUILDER *builder,
+                                       IC_PROGRAM_VALUE a,
+                                       IC_PROGRAM_VALUE count);
+
+/*
+ `a` shifted right by `count` bits, 0 to 63, NULL if either is. A
+ signed value keeps its sign; one of an unsigned column is filled with
+ zeros.
+
+ # Safety
+
+ As `ic_program_column`.
+ */
+IC_PROGRAM_VALUE ic_program_shift_right(IC_PROGRAM_BUILDER *builder,
+                                        IC_PROGRAM_VALUE a,
+                                        IC_PROGRAM_VALUE count);
+
+/*
+ `a` with every bit inverted, NULL if it is.
+
+ # Safety
+
+ As `ic_program_column`.
+ */
+IC_PROGRAM_VALUE ic_program_bit_not(IC_PROGRAM_BUILDER *builder,
+                                    IC_PROGRAM_VALUE a);
+
+/*
  `a` compared with `b` as `cmp`, one of the `IC_CMP_*` values, says;
  unknown if either is NULL. `IC_PROGRAM_NONE` for another `cmp`.
 
@@ -3843,6 +4165,67 @@ IC_PROGRAM_COND ic_program_compare(IC_PROGRAM_BUILDER *builder,
                                    uint32_t cmp,
                                    IC_PROGRAM_VALUE a,
                                    IC_PROGRAM_VALUE b);
+
+/*
+ What `test`, one of the `IC_BITS_*` values, says of the bits of
+ `a`, a BIT column, against `mask`, an `ic_program_constant` of that
+ column or of one of its type; unknown if the column or the mask is
+ NULL. A value that is no BIT column and a mask that is no such
+ constant fail the finish. `IC_PROGRAM_NONE` for another `test`.
+
+ # Safety
+
+ As `ic_program_column`.
+ */
+IC_PROGRAM_COND ic_program_bit_test(IC_PROGRAM_BUILDER *builder,
+                                    uint32_t test,
+                                    IC_PROGRAM_VALUE a,
+                                    IC_PROGRAM_VALUE mask);
+
+/*
+ True if `a`, a column of characters or of bytes, matches the
+ `len` bytes of `pattern` as SQL's LIKE has it; unknown if the column
+ is NULL. In the pattern `%` stands for any characters, `_` for one,
+ and `\` before either, or before itself, for that character. The
+ pattern is in the column's character set, is copied, and is not
+ empty: an empty one, a value that is no column and a column of
+ another kind fail the finish. `IC_PROGRAM_NONE` for a null `pattern`.
+
+ # Safety
+
+ As `ic_program_column`; `pattern` is null or points to `len`
+ readable bytes.
+ */
+IC_PROGRAM_COND ic_program_like(IC_PROGRAM_BUILDER *builder,
+                                IC_PROGRAM_VALUE a,
+                                const uint8_t *pattern,
+                                size_t len);
+
+/*
+ True if `a` does not match `pattern`; unknown if the column is NULL.
+ As `ic_program_like` otherwise.
+
+ # Safety
+
+ As `ic_program_like`.
+ */
+IC_PROGRAM_COND ic_program_not_like(IC_PROGRAM_BUILDER *builder,
+                                    IC_PROGRAM_VALUE a,
+                                    const uint8_t *pattern,
+                                    size_t len);
+
+/*
+ True if the program runs on a row its operation inserts: only for a
+ write that asks for its program there (`program_on_insert` of
+ `IC_WRITE_KEY_ARGS`, `ic_request_set_program_on_insert`), and never
+ unknown. Such a row has its columns' defaults, NULL where there is
+ none, and the write's values only after the program.
+
+ # Safety
+
+ As `ic_program_column`.
+ */
+IC_PROGRAM_COND ic_program_inserts(IC_PROGRAM_BUILDER *builder);
 
 /*
  True if `a` is NULL.
@@ -3898,8 +4281,9 @@ IC_PROGRAM_COND ic_program_not(IC_PROGRAM_BUILDER *builder, IC_PROGRAM_COND x);
 /*
  Column `column` = `value`, once the program's condition has passed:
  a constant of any type, or for an integer column of 32 or 64 bits a
- value worked out in registers. A column is assigned once; a program
- that assigns runs only on an update. What is wrong comes back from
+ value worked out in registers. A column is assigned once, or by
+ `ic_program_assign_if` alone; a program that assigns runs only on an
+ update or a write. What is wrong comes back from
  the finish.
 
  # Safety
@@ -3908,6 +4292,23 @@ IC_PROGRAM_COND ic_program_not(IC_PROGRAM_BUILDER *builder, IC_PROGRAM_COND x);
  */
 int32_t ic_program_assign(IC_PROGRAM_BUILDER *builder,
                           uint32_t column,
+                          IC_PROGRAM_VALUE value);
+
+/*
+ Output `output`, 0 to 15, = `value`, once the program's condition
+ has passed and before its assignments, so that a column read for it
+ is as the row had it. The operation reads it back
+ (`ic_apid_query_output`, `ic_apid_scan_output`). The value must not
+ be NULL: a NULL fails the program
+ (`IC_NDB_ERROR_PROGRAM_NULL_REGISTER`). An output is given once;
+ what is wrong comes back from the finish (`IC_ERROR_BAD_PROGRAM`).
+
+ # Safety
+
+ As `ic_program_column`.
+ */
+int32_t ic_program_output(IC_PROGRAM_BUILDER *builder,
+                          uint32_t output,
                           IC_PROGRAM_VALUE value);
 
 /*
@@ -3923,6 +4324,61 @@ int32_t ic_program_assign_if(IC_PROGRAM_BUILDER *builder,
                              IC_PROGRAM_COND cond);
 
 /*
+ A check: unless `cond` is true the program refuses the row with
+ `code`, a code of the application's own, `IC_NDB_ERROR_OWN_FIRST` to
+ `IC_NDB_ERROR_OWN_LAST`, so that a failed operation says which check
+ its row missed. Checks are made in the order given, before the
+ program's condition and its assignments, and the first the row
+ misses decides the code; a condition that is unknown, from a NULL,
+ is missed. The operation fails with the code whatever its abort
+ option, which alone decides whether its transaction is rolled back.
+ A program with checks runs on key operations only: a scan refuses it
+ (`IC_ERROR_NOT_SUPPORTED`). What is wrong, another code among it,
+ comes back from the finish (`IC_ERROR_BAD_PROGRAM`).
+
+ # Safety
+
+ As `ic_program_column`.
+ */
+int32_t ic_program_refuse_unless(IC_PROGRAM_BUILDER *builder,
+                                 IC_PROGRAM_COND cond,
+                                 uint32_t code);
+
+/*
+ A check as `ic_program_refuse_unless` makes one, the other way
+ round: if `cond` is true the program refuses the row with `code`.
+ The two differ for a condition that is unknown, from a NULL: such a
+ row passes this check, where `ic_program_refuse_unless` of the
+ condition's NOT, unknown too, refuses it.
+
+ # Safety
+
+ As `ic_program_column`.
+ */
+int32_t ic_program_refuse_if(IC_PROGRAM_BUILDER *builder,
+                             IC_PROGRAM_COND cond,
+                             uint32_t code);
+
+/*
+ A scan stops in a fragment after the first row there that passes the
+ program's condition and has `cond` true: the row is returned and is
+ its fragment's last. The scan's other fragments go on, each to a
+ last row of its own, so a scan of a table of several partitions may
+ return a row from each. A condition that is unknown, from a NULL,
+ does not stop it. A key operation runs the program as if this were
+ not said. A program has one such condition: a second comes back from
+ the finish (`IC_ERROR_BAD_PROGRAM`). A continuous scan does not take
+ the program (`IC_ERROR_NOT_SUPPORTED`): RonDB 26.10 aborts the data
+ node on it.
+
+ # Safety
+
+ As `ic_program_column`.
+ */
+int32_t ic_program_stop_after(IC_PROGRAM_BUILDER *builder,
+                              IC_PROGRAM_COND cond);
+
+/*
  Compile the condition `top` with the builder's assignments into a
  program, which any number of operations may run, each with its own
  inputs. The builder stays, and may finish another.
@@ -3934,8 +4390,9 @@ int32_t ic_program_assign_if(IC_PROGRAM_BUILDER *builder,
  string or other non-integer worked out in registers;
  `IC_ERROR_CONDITION_TOO_COMPLEX` for more than eight registers at
  once, or a program too long; `IC_ERROR_FIELD_ALREADY_DEFINED` for a
- column assigned twice. The program is the caller's, freed with
- `ic_program_free`; any thread may use it.
+ column assigned twice, unless under a condition each time. The
+ program is the caller's, freed with `ic_program_free`; any thread
+ may use it.
 
  # Safety
 
@@ -3958,6 +4415,887 @@ int32_t ic_program_builder_finish_no_condition(IC_PROGRAM_BUILDER *builder,
                                                IC_PROGRAM **program);
 
 /*
+ A builder of a program over a table, written an instruction at a
+ time (chapter 04, "Instructions"): what goes into which of the
+ `IC_PROGRAM_REGISTERS` registers, where the labels stand, and which
+ instruction jumps to which, forwards or backwards. It is for what a
+ condition and its assignments cannot say, a loop first of all; an
+ `IC_PROGRAM_BUILDER` is told what must hold and lays the
+ instructions out itself. `ic_instructions_finish` gives the program,
+ an `IC_PROGRAM` as the other builder's, run the same way.
+
+ A register holds an integer of 64 bits or NULL, and nothing a
+ program can count on before it puts something there. A comparison
+ of a NULL register fails the program
+ (`IC_NDB_ERROR_PROGRAM_NULL_REGISTER`). The data node ends a program
+ that runs too long on a row (`IC_NDB_ERROR_PROGRAM_TOO_LONG`), so a
+ loop that does not end fails its operation, or ends its scan.
+
+ What is wrong, a register beyond the eighth, a column the table
+ lacks, a label that is not the builder's, is kept as the builder's
+ error, which the finish gives; each function returns 0 unless its
+ builder is null (`IC_ERROR_NULL_POINTER`).
+
+ The builder is the caller's, freed with `ic_instructions_free`; one
+ thread uses it at a time.
+
+ # Safety
+
+ `def` is a table handle not yet freed; `builder` points to writable
+ storage for a pointer.
+ */
+int32_t ic_instructions_create(const IC_TABLE_DEF *def,
+                               IC_INSTRUCTION_BUILDER **builder);
+
+/*
+ Free an instruction builder handle. The programs it finished stay.
+
+ # Safety
+
+ A non-null `builder` is an instruction builder handle not yet freed,
+ freed here.
+ */
+void ic_instructions_free(IC_INSTRUCTION_BUILDER *builder);
+
+/*
+ A new label, to be placed once and jumped to from anywhere, before
+ or after it is placed; `IC_PROGRAM_NONE` for a null builder. It is
+ this builder's alone, and another builder refuses it
+ (`IC_ERROR_BAD_PROGRAM`) by the mark in its upper 16 bits; the
+ marks go round, so a builder made 65,534 builders after this one
+ cannot tell it from its own.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+IC_PROGRAM_LABEL ic_instructions_label(IC_INSTRUCTION_BUILDER *builder);
+
+/*
+ Place `label` before the next instruction.
+
+ # Safety
+
+ A non-null `builder` is an instruction builder handle not yet freed,
+ used by this thread alone.
+ */
+int32_t ic_instructions_place(IC_INSTRUCTION_BUILDER *builder,
+                              IC_PROGRAM_LABEL label);
+
+/*
+ R`reg` = the row's value of `column`, an integer column; NULL if
+ the column is.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_read_column(IC_INSTRUCTION_BUILDER *builder,
+                                    uint32_t reg,
+                                    uint32_t column);
+
+/*
+ `column` = R`reg`, cut to the column's size; NULL if the register
+ is. An integer column of 32 or 64 bits; a program that writes runs
+ only on an update.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_write_column(IC_INSTRUCTION_BUILDER *builder,
+                                     uint32_t column,
+                                     uint32_t reg);
+
+/*
+ R`reg` = NULL.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_set_null(IC_INSTRUCTION_BUILDER *builder, uint32_t reg);
+
+/*
+ R`reg` = `value`.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_set_integer(IC_INSTRUCTION_BUILDER *builder,
+                                    uint32_t reg,
+                                    int64_t value);
+
+/*
+ R`reg` = input `input`, 0 to 15, which each operation sets.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_read_input(IC_INSTRUCTION_BUILDER *builder,
+                                   uint32_t reg,
+                                   uint32_t input);
+
+/*
+ R`reg` = the type of the operation the program runs for, never
+ NULL: `IC_OP_TYPE_INSERT` for a write whose row is new, which the
+ program sees only where the write asks for it (`program_on_insert`
+ of `IC_WRITE_KEY_ARGS`, `ic_request_set_program_on_insert`), and
+ `IC_OP_TYPE_UPDATE` for a write or an update whose row was there.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_load_op_type(IC_INSTRUCTION_BUILDER *builder,
+                                     uint32_t reg);
+
+/*
+ Output `output`, 0 to 15, = R`reg`, which must hold a value: a NULL
+ fails the program (`IC_NDB_ERROR_PROGRAM_NULL_REGISTER`). The
+ operation reads back every output the program has an instruction
+ for (`ic_apid_query_output`, `ic_apid_scan_output`), so each must be
+ written on every way through it that accepts: one left unwritten
+ fails the operation (`IC_NDB_ERROR_PROGRAM_OUTPUT`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_write_output(IC_INSTRUCTION_BUILDER *builder,
+                                     uint32_t output,
+                                     uint32_t reg);
+
+/*
+ R`dest` = R`a` + R`b`; NULL if either is.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_add(IC_INSTRUCTION_BUILDER *builder,
+                            uint32_t dest,
+                            uint32_t a,
+                            uint32_t b);
+
+/*
+ R`dest` = R`a` - R`b`; NULL if either is.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_subtract(IC_INSTRUCTION_BUILDER *builder,
+                                 uint32_t dest,
+                                 uint32_t a,
+                                 uint32_t b);
+
+/*
+ R`dest` = R`src` + `value`, in one instruction; NULL if R`src` is.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_add_integer(IC_INSTRUCTION_BUILDER *builder,
+                                    uint32_t dest,
+                                    uint32_t src,
+                                    uint16_t value);
+
+/*
+ R`dest` = R`src` - `value`, in one instruction; NULL if R`src` is.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_subtract_integer(IC_INSTRUCTION_BUILDER *builder,
+                                         uint32_t dest,
+                                         uint32_t src,
+                                         uint16_t value);
+
+/*
+ R`dest` = R`a` × R`b`; NULL if either is. A product that does not
+ fit 64 bits fails the program (`IC_NDB_ERROR_PROGRAM_OVERFLOW`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_multiply(IC_INSTRUCTION_BUILDER *builder,
+                                 uint32_t dest,
+                                 uint32_t a,
+                                 uint32_t b);
+
+/*
+ R`dest` = R`src` × `value`, in one instruction; NULL if R`src` is.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_multiply_integer(IC_INSTRUCTION_BUILDER *builder,
+                                         uint32_t dest,
+                                         uint32_t src,
+                                         uint16_t value);
+
+/*
+ R`dest` = R`a` ÷ R`b`, what is over dropped; NULL if either is. A
+ divisor of 0 fails the program (`IC_NDB_ERROR_PROGRAM_DIVISOR`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_divide(IC_INSTRUCTION_BUILDER *builder,
+                               uint32_t dest,
+                               uint32_t a,
+                               uint32_t b);
+
+/*
+ R`dest` = R`src` ÷ `value`, in one instruction; NULL if R`src` is.
+ A `value` of 0 fails the finish (`IC_ERROR_BAD_PROGRAM`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_divide_integer(IC_INSTRUCTION_BUILDER *builder,
+                                       uint32_t dest,
+                                       uint32_t src,
+                                       uint16_t value);
+
+/*
+ R`dest` = what is over of R`a` ÷ R`b`, with R`a`'s sign; NULL if
+ either is. A divisor of 0 fails the program
+ (`IC_NDB_ERROR_PROGRAM_DIVISOR`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_remainder(IC_INSTRUCTION_BUILDER *builder,
+                                  uint32_t dest,
+                                  uint32_t a,
+                                  uint32_t b);
+
+/*
+ R`dest` = what is over of R`src` ÷ `value`, in one instruction;
+ NULL if R`src` is. A `value` of 0 fails the finish
+ (`IC_ERROR_BAD_PROGRAM`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_remainder_integer(IC_INSTRUCTION_BUILDER *builder,
+                                          uint32_t dest,
+                                          uint32_t src,
+                                          uint16_t value);
+
+/*
+ R`dest` = R`a` AND R`b`, bit by bit; NULL if either is.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_bit_and(IC_INSTRUCTION_BUILDER *builder,
+                                uint32_t dest,
+                                uint32_t a,
+                                uint32_t b);
+
+/*
+ R`dest` = R`src` AND `value`, bit by bit, in one instruction; NULL
+ if R`src` is.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_bit_and_integer(IC_INSTRUCTION_BUILDER *builder,
+                                        uint32_t dest,
+                                        uint32_t src,
+                                        uint16_t value);
+
+/*
+ R`dest` = R`a` OR R`b`, bit by bit; NULL if either is.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_bit_or(IC_INSTRUCTION_BUILDER *builder,
+                               uint32_t dest,
+                               uint32_t a,
+                               uint32_t b);
+
+/*
+ R`dest` = R`src` OR `value`, bit by bit, in one instruction; NULL
+ if R`src` is.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_bit_or_integer(IC_INSTRUCTION_BUILDER *builder,
+                                       uint32_t dest,
+                                       uint32_t src,
+                                       uint16_t value);
+
+/*
+ R`dest` = R`a` XOR R`b`, bit by bit; NULL if either is.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_bit_xor(IC_INSTRUCTION_BUILDER *builder,
+                                uint32_t dest,
+                                uint32_t a,
+                                uint32_t b);
+
+/*
+ R`dest` = R`src` XOR `value`, bit by bit, in one instruction; NULL
+ if R`src` is.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_bit_xor_integer(IC_INSTRUCTION_BUILDER *builder,
+                                        uint32_t dest,
+                                        uint32_t src,
+                                        uint16_t value);
+
+/*
+ R`dest` = R`src` with every bit inverted; NULL if R`src` is.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_bit_not(IC_INSTRUCTION_BUILDER *builder,
+                                uint32_t dest,
+                                uint32_t src);
+
+/*
+ R`dest` = R`a` shifted left by R`count` bits; NULL if either is. A
+ count that is not 0 to 63 fails the program
+ (`IC_NDB_ERROR_PROGRAM_SHIFT`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_shift_left(IC_INSTRUCTION_BUILDER *builder,
+                                   uint32_t dest,
+                                   uint32_t a,
+                                   uint32_t count);
+
+/*
+ R`dest` = R`src` shifted left by `count` bits, 0 to 63, in one
+ instruction; NULL if R`src` is. Another count fails the finish
+ (`IC_ERROR_BAD_PROGRAM`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_shift_left_integer(IC_INSTRUCTION_BUILDER *builder,
+                                           uint32_t dest,
+                                           uint32_t src,
+                                           uint32_t count);
+
+/*
+ R`dest` = R`a` shifted right by R`count` bits; NULL if either is. A
+ signed value keeps its sign, and one read from an unsigned column is
+ filled with zeros. A count that is not 0 to 63 fails the program
+ (`IC_NDB_ERROR_PROGRAM_SHIFT`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_shift_right(IC_INSTRUCTION_BUILDER *builder,
+                                    uint32_t dest,
+                                    uint32_t a,
+                                    uint32_t count);
+
+/*
+ R`dest` = R`src` shifted right by `count` bits, 0 to 63, in one
+ instruction; NULL if R`src` is. Another count fails the finish
+ (`IC_ERROR_BAD_PROGRAM`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_shift_right_integer(IC_INSTRUCTION_BUILDER *builder,
+                                            uint32_t dest,
+                                            uint32_t src,
+                                            uint32_t count);
+
+/*
+ Jump to `to`: forwards, or backwards to a label placed before,
+ which makes a loop.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_jump(IC_INSTRUCTION_BUILDER *builder,
+                             IC_PROGRAM_LABEL to);
+
+/*
+ Jump to `to` if R`reg` is NULL, else go on.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_jump_if_null(IC_INSTRUCTION_BUILDER *builder,
+                                     uint32_t reg,
+                                     IC_PROGRAM_LABEL to);
+
+/*
+ Jump to `to` if `column`, of any type, compares as `cmp` says, an
+ `IC_CMP_*`, with its value in `row`, a row of `len` bytes laid out
+ by `rec`, a record over the builder's table; else go on, as a NULL
+ column does. The value is copied now, and characters compare by the
+ column's collation. A NULL in the row fails the finish
+ (`IC_ERROR_BAD_PROGRAM`): `ic_instructions_jump_if_column_null`
+ tests for one. `IC_ERROR_NULL_POINTER` for a null `rec`.
+
+ # Safety
+
+ As `ic_instructions_place`; a non-null `rec` is a record handle not
+ yet freed; a non-null `row` points to `len` readable bytes.
+ */
+int32_t ic_instructions_jump_if_column(IC_INSTRUCTION_BUILDER *builder,
+                                       uint32_t cmp,
+                                       uint32_t column,
+                                       const IC_RECORD *rec,
+                                       const uint8_t *row,
+                                       size_t len,
+                                       IC_PROGRAM_LABEL to);
+
+/*
+ Jump to `to` if the bits of `column`, a BIT column, are against a
+ mask as `test` says, an `IC_BITS_*`; else go on, as a NULL column
+ does. The mask is the column's value in `row`, a row of `len` bytes
+ laid out by `rec`, a record over the builder's table, copied now. A
+ column that is no BIT column and a NULL in the row fail the finish.
+ `IC_ERROR_NULL_POINTER` for a null `rec`.
+
+ # Safety
+
+ As `ic_instructions_jump_if_column`.
+ */
+int32_t ic_instructions_jump_if_bits(IC_INSTRUCTION_BUILDER *builder,
+                                     uint32_t test,
+                                     uint32_t column,
+                                     const IC_RECORD *rec,
+                                     const uint8_t *row,
+                                     size_t len,
+                                     IC_PROGRAM_LABEL to);
+
+/*
+ Jump to `to` if column `a` compares with column `b` as `cmp` says,
+ an `IC_CMP_*`, else go on, as it does where either is NULL. The two
+ are of one type, length, precision, scale and collation, or the
+ finish fails (`IC_ERROR_NOT_COMPARABLE`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_jump_if_columns(IC_INSTRUCTION_BUILDER *builder,
+                                        uint32_t cmp,
+                                        uint32_t a,
+                                        uint32_t b,
+                                        IC_PROGRAM_LABEL to);
+
+/*
+ Jump to `to` if `column`, of any type, is NULL, else go on.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_jump_if_column_null(IC_INSTRUCTION_BUILDER *builder,
+                                            uint32_t column,
+                                            IC_PROGRAM_LABEL to);
+
+/*
+ Jump to `to` if `column`, of any type, holds a value, else go on.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_jump_if_column_value(IC_INSTRUCTION_BUILDER *builder,
+                                             uint32_t column,
+                                             IC_PROGRAM_LABEL to);
+
+/*
+ Jump to `to` if `column`, one of characters or of bytes, matches
+ the `len` bytes of `pattern` as SQL's LIKE has it, else go on; a
+ NULL column goes on. The pattern is as `ic_program_like`'s: an
+ empty one and a column of another kind fail the finish.
+ `IC_ERROR_NULL_POINTER` for a null `pattern`.
+
+ # Safety
+
+ As `ic_instructions_place`; `pattern` is null or points to `len`
+ readable bytes.
+ */
+int32_t ic_instructions_jump_if_like(IC_INSTRUCTION_BUILDER *builder,
+                                     uint32_t column,
+                                     const uint8_t *pattern,
+                                     size_t len,
+                                     IC_PROGRAM_LABEL to);
+
+/*
+ Jump to `to` if `column` does not match `pattern`, else go on; a
+ NULL column goes on, as one that matches does. As
+ `ic_instructions_jump_if_like` otherwise.
+
+ # Safety
+
+ As `ic_instructions_jump_if_like`.
+ */
+int32_t ic_instructions_jump_if_not_like(IC_INSTRUCTION_BUILDER *builder,
+                                         uint32_t column,
+                                         const uint8_t *pattern,
+                                         size_t len,
+                                         IC_PROGRAM_LABEL to);
+
+/*
+ Jump to `to` if R`reg` holds a value, else go on.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_jump_if_value(IC_INSTRUCTION_BUILDER *builder,
+                                      uint32_t reg,
+                                      IC_PROGRAM_LABEL to);
+
+/*
+ End: the row passes, and an update's columns are written.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_accept(IC_INSTRUCTION_BUILDER *builder);
+
+/*
+ End: the row passes and is the last of its fragment, which the scan
+ reads no further. The scan's other fragments go on, each to a last
+ row of its own. A key operation takes it as `ic_instructions_accept`.
+ A continuous scan does not take a program that has one
+ (`IC_ERROR_NOT_SUPPORTED`): RonDB 26.10 aborts the data node on it.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_accept_last(IC_INSTRUCTION_BUILDER *builder);
+
+/*
+ End: the row is refused as a missed condition is. A scan passes it
+ over; a key operation fails with `IC_NDB_ERROR_CONDITION` where it
+ aborts on error and with `IC_NDB_ERROR_NO_SUCH_ROW` where it ignores
+ errors.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_refuse(IC_INSTRUCTION_BUILDER *builder);
+
+/*
+ End: the row is refused with `code`, a code of the application's
+ own, `IC_NDB_ERROR_OWN_FIRST` to `IC_NDB_ERROR_OWN_LAST`, whatever the
+ operation's abort option. Key operations only: a scan does not take
+ a program that has one (`IC_ERROR_NOT_SUPPORTED`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_refuse_with(IC_INSTRUCTION_BUILDER *builder,
+                                    uint32_t code);
+
+/*
+ Jump to `to` if R`a` compares with R`b` as `cmp` says, an `IC_CMP_*`,
+ else go on. Both must hold values: a NULL fails the program. Another
+ `cmp` fails the finish (`IC_ERROR_BAD_PROGRAM`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_jump_if(IC_INSTRUCTION_BUILDER *builder,
+                                uint32_t cmp,
+                                uint32_t a,
+                                uint32_t b,
+                                IC_PROGRAM_LABEL to);
+
+/*
+ R`dest` = R`src`, NULL too, and unsigned if it is.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_copy(IC_INSTRUCTION_BUILDER *builder,
+                             uint32_t dest,
+                             uint32_t src);
+
+/*
+ Jump to `to` if R`reg` compares with `value`, 0 to 63, as `cmp`
+ says, an `IC_CMP_*`, in one instruction; else go on. A NULL register
+ fails the program (`IC_NDB_ERROR_PROGRAM_NULL_REGISTER`). Another
+ `cmp` and a greater `value` fail the finish (`IC_ERROR_BAD_PROGRAM`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_jump_if_integer(IC_INSTRUCTION_BUILDER *builder,
+                                        uint32_t cmp,
+                                        uint32_t reg,
+                                        uint32_t value,
+                                        IC_PROGRAM_LABEL to);
+
+/*
+ `column`, whole, into memory at R`at`, a multiple of 4; R`size` =
+ its bytes, NULL for a NULL column. The bytes are the column's as the
+ data node keeps them, its one or two length bytes first where it has
+ them, and stand 4 bytes after R`at`.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_read_column_to_memory(IC_INSTRUCTION_BUILDER *builder,
+                                              uint32_t column,
+                                              uint32_t at,
+                                              uint32_t size);
+
+/*
+ R`count` bytes of `column`, 1 or more, from its byte R`from` on, into
+ memory 4 bytes after R`at`; R`size` = the bytes read, NULL for a NULL
+ column and past the column's end. RonDB 26.10.1 reads a column with
+ length bytes from its first byte whatever R`from` says.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_read_column_part(IC_INSTRUCTION_BUILDER *builder,
+                                         uint32_t column,
+                                         uint32_t at,
+                                         uint32_t from,
+                                         uint32_t count,
+                                         uint32_t size);
+
+/*
+ R`dest` = the bytes of memory at `offset`, as `width` says, an
+ `IC_MEMORY_*`: 1, 2 or 4 bytes give an unsigned value, 8 a signed
+ one. Another `width` fails the finish (`IC_ERROR_BAD_PROGRAM`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_load(IC_INSTRUCTION_BUILDER *builder,
+                             uint32_t width,
+                             uint32_t dest,
+                             uint16_t offset);
+
+/*
+ R`dest` = the bytes of memory at R`at`, as `ic_instructions_load`.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_load_at(IC_INSTRUCTION_BUILDER *builder,
+                                uint32_t width,
+                                uint32_t dest,
+                                uint32_t at);
+
+/*
+ Memory at `offset` = R`src`, as many bytes as `width` says. 1, 2 and
+ 4 bytes are of an unsigned register and 8 of a signed one: another
+ kind, and a NULL, fail the program
+ (`IC_NDB_ERROR_PROGRAM_NULL_REGISTER`).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_store(IC_INSTRUCTION_BUILDER *builder,
+                              uint32_t width,
+                              uint16_t offset,
+                              uint32_t src);
+
+/*
+ Memory at R`at` = R`src`, as `ic_instructions_store`.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_store_at(IC_INSTRUCTION_BUILDER *builder,
+                                 uint32_t width,
+                                 uint32_t at,
+                                 uint32_t src);
+
+/*
+ The 8 bytes of memory at `offset` = R`src`, signed or unsigned; a
+ NULL fails the program.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_store_register(IC_INSTRUCTION_BUILDER *builder,
+                                       uint16_t offset,
+                                       uint32_t src);
+
+/*
+ R`size` bytes of memory at R`at` = 0.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_zero_memory(IC_INSTRUCTION_BUILDER *builder,
+                                    uint32_t at,
+                                    uint32_t size);
+
+/*
+ R`dest` = the two bytes of memory at R`at` as a length, the low one
+ first.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_load_size(IC_INSTRUCTION_BUILDER *builder,
+                                  uint32_t dest,
+                                  uint32_t at);
+
+/*
+ The two bytes of memory at R`at` = R`size` as a length, 1 or more
+ (`IC_NDB_ERROR_PROGRAM_PART` otherwise).
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_store_size(IC_INSTRUCTION_BUILDER *builder,
+                                   uint32_t at,
+                                   uint32_t size);
+
+/*
+ `column` = R`size` bytes of memory, 4 bytes after R`at`, a multiple
+ of 4: the column's bytes as the data node keeps them, the length
+ bytes first where it has them. A size of 0 makes the column NULL. On
+ an update only.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_write_column_from_memory(IC_INSTRUCTION_BUILDER *builder,
+                                                 uint32_t column,
+                                                 uint32_t at,
+                                                 uint32_t size);
+
+/*
+ R`size` bytes of memory, 8 bytes after R`at`, appended to `column`,
+ one with length bytes: length bytes as the column's and then what is
+ appended, R`size` counting both. On an update only.
+
+ What is appended must fit the column: RonDB 26.10.1 takes an append
+ that makes the column longer than it may be, and the data node that
+ next reads the row stops.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_append_column_from_memory(IC_INSTRUCTION_BUILDER *builder,
+                                                  uint32_t column,
+                                                  uint32_t at,
+                                                  uint32_t size);
+
+/*
+ R`size` bytes of memory, 8 bytes after R`at`, with no length bytes
+ of their own, written into `column` from its byte R`from` on, the
+ column's length bytes counted in R`from`. One with length bytes, on
+ an update only.
+
+ The column must not be NULL: RonDB 26.10.1 stops its data nodes at
+ the commit of such a write.
+
+ # Safety
+
+ As `ic_instructions_place`.
+ */
+int32_t ic_instructions_write_column_part(IC_INSTRUCTION_BUILDER *builder,
+                                          uint32_t column,
+                                          uint32_t at,
+                                          uint32_t size,
+                                          uint32_t from);
+
+/*
+ `len` bytes at `bytes`, 1 to 32 632, into memory at R`at`; R`size` =
+ their number. They are copied into the program.
+ `IC_ERROR_NULL_POINTER` for null `bytes`.
+
+ # Safety
+
+ As `ic_instructions_place`; `bytes` is null or points to `len`
+ readable bytes.
+ */
+int32_t ic_instructions_copy_to_memory(IC_INSTRUCTION_BUILDER *builder,
+                                       uint32_t at,
+                                       uint32_t size,
+                                       const uint8_t *bytes,
+                                       size_t len);
+
+/*
+ The program, once every label a jump goes to is placed and the last
+ instruction is an ending or a jump; its handle is the caller's,
+ freed with `ic_program_free`. The builder stays and can be freed.
+
+ Errors: the builder's first error, `IC_ERROR_BAD_PROGRAM` for a
+ register, input, label or code that is not one, a label used and
+ not placed, or a last instruction a row could run past;
+ `IC_ERROR_NO_SUCH_FIELD` for a column the table lacks;
+ `IC_ERROR_NOT_SUPPORTED` for a column that is not an integer, or
+ not one of 32 or 64 bits where it is written;
+ `IC_ERROR_CONDITION_TOO_COMPLEX` for a program too long.
+
+ # Safety
+
+ A non-null `builder` is an instruction builder handle not yet freed,
+ used by this thread alone; `program` points to writable storage for
+ a pointer.
+ */
+int32_t ic_instructions_finish(IC_INSTRUCTION_BUILDER *builder,
+                               IC_PROGRAM **program);
+
+/*
  Free a program handle. The queries, scans and shapes that run it
  keep it.
 
@@ -3978,6 +5316,27 @@ void ic_program_free(IC_PROGRAM *program);
 bool ic_program_writes(const IC_PROGRAM *program);
 
 /*
+ The outputs the program writes, a bit each, output 0 the lowest; 0
+ for a null program. An operation reads these back.
+
+ # Safety
+
+ A non-null `program` is a program handle not yet freed.
+ */
+uint32_t ic_program_outputs(const IC_PROGRAM *program);
+
+/*
+ True if the program ends a fragment at a row (`ic_program_stop_after`,
+ `ic_instructions_accept_last`), which a continuous scan does not
+ take; false for a null program.
+
+ # Safety
+
+ A non-null `program` is a program handle not yet freed.
+ */
+bool ic_program_stops(const IC_PROGRAM *program);
+
+/*
  The inputs the program reads, a bit each, input 0 the lowest; 0 for a
  null program.
 
@@ -3994,7 +5353,9 @@ uint32_t ic_program_inputs(const IC_PROGRAM *program);
  checked as each is defined (`IC_ERROR_NOT_SUPPORTED`). A row the
  program refuses fails the query with `IC_NDB_ERROR_CONDITION` where it
  aborts on error, rolling the transaction back, and with
- `IC_NDB_ERROR_NO_SUCH_ROW` where it ignores errors.
+ `IC_NDB_ERROR_NO_SUCH_ROW` where it ignores errors; a row that misses
+ one of the program's checks fails it with the check's code in both
+ (`ic_program_refuse_unless`).
 
  Errors: `IC_ERROR_BAD_PROGRAM` for a program of another table;
  `IC_ERROR_TRANSACTION_ACTIVE` while the query is defined or sent;
@@ -4025,6 +5386,23 @@ int32_t ic_apid_query_set_input(IC_APID_CONNECTION *conn,
                                 IC_QUERY_ID query,
                                 uint32_t input,
                                 int64_t value);
+
+/*
+ Output `output`, 0 to 15, as the query's program gave it when the
+ operation last ran, into `value`. False, with `value` untouched,
+ before the operation has completed, for one that failed or whose
+ program did not accept, for an output the program does not write,
+ and for an id that names no query.
+
+ # Safety
+
+ `conn` is a connection handle not yet freed; a non-null `value`
+ points to a writable `int64_t`.
+ */
+bool ic_apid_query_output(IC_APID_CONNECTION *conn,
+                          IC_QUERY_ID query,
+                          uint32_t output,
+                          int64_t *value);
 
 /*
  For an update, read the columns of `rec` after its program, into the
@@ -4064,7 +5442,8 @@ const uint8_t *ic_apid_query_after_row(IC_APID_CONNECTION *conn,
  a NULL `program`: a row it refuses is passed over at the data node.
 
  Errors: `IC_ERROR_BAD_PROGRAM` for a program of another table;
- `IC_ERROR_NOT_SUPPORTED` for one that assigns; `IC_ERROR_SCAN_ACTIVE`
+ `IC_ERROR_NOT_SUPPORTED` for one that assigns, or one with checks,
+ whose codes would end the scan; `IC_ERROR_SCAN_ACTIVE`
  while a run is on; `IC_ERROR_NO_SUCH_FIELD` for an id that names no
  scan.
 
@@ -4099,9 +5478,13 @@ int32_t ic_apid_conn_set_scan_input(IC_APID_CONNECTION *conn,
  `program`, as `ic_apid_query_set_program` has a query run it. A plain
  operation and one with a program are of two shapes.
 
+ A shape through a unique index takes a program too, for its reads,
+ updates and deletes.
+
  Errors: `IC_ERROR_BAD_PROGRAM` for a program of another table;
- `IC_ERROR_NOT_SUPPORTED` for a shape through a unique index. The new
- shape is the caller's, freed with `ic_op_shape_free`, as is `shape`.
+ `IC_ERROR_NOT_SUPPORTED` for a shape whose attribute record names
+ blob fields. The new shape is the caller's, freed with
+ `ic_op_shape_free`, as is `shape`.
 
  # Safety
 
@@ -4118,8 +5501,9 @@ int32_t ic_op_shape_with_program(const IC_OP_SHAPE *shape,
  `ic_request_after_row` gives.
 
  Errors: `IC_ERROR_KEY_RECORD` for a record over another table;
- `IC_ERROR_NOT_SUPPORTED` for a shape through a unique index. The new
- shape is the caller's, freed with `ic_op_shape_free`.
+ `IC_ERROR_NOT_SUPPORTED` for a shape whose attribute record names
+ blob fields. The new shape is the caller's, freed with
+ `ic_op_shape_free`.
 
  # Safety
 
@@ -4136,8 +5520,8 @@ int32_t ic_op_shape_reading_after(const IC_OP_SHAPE *shape,
  a scan.
 
  Errors: `IC_ERROR_BAD_PROGRAM` for a program of another table;
- `IC_ERROR_NOT_SUPPORTED` for one that assigns. The new shape is the
- caller's, freed with `ic_scan_shape_free`.
+ `IC_ERROR_NOT_SUPPORTED` for one that assigns, or one with checks.
+ The new shape is the caller's, freed with `ic_scan_shape_free`.
 
  # Safety
 
@@ -4178,6 +5562,22 @@ int32_t ic_request_set_input(IC_REQUEST *request,
 const uint8_t *ic_request_after_row(const IC_REQUEST *request,
                                     uint32_t op,
                                     size_t *len);
+
+/*
+ Output `output`, 0 to 15, as operation `op`'s program gave it in
+ the last run, into `value`. False, with `value` untouched, before a
+ run, for an operation that failed, for an output the program does
+ not write, and for an `op` the request does not have.
+
+ # Safety
+
+ As `ic_request_key_row`; a non-null `value` points to a writable
+ `int64_t`.
+ */
+bool ic_request_output(const IC_REQUEST *request,
+                       uint32_t op,
+                       uint32_t output,
+                       int64_t *value);
 
 /*
  Set input `input`, 0 to 15, of the reader's shape's program to

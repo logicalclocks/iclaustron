@@ -591,21 +591,41 @@ which runs in the data node on the row an operation holds there:
   row does not meet it, such as an update that only happens while a
   column still has the value the application read;
 - an **update's assignments**, worked out from the row, such as adding
-  to a counter without reading it first.
+  to a counter without reading it first;
+- a **write's** condition and assignments, on the row the write finds
+  and, where it asks, on the row it makes ("Programs on a write"
+  below).
 
 **Building one.** A builder over a table makes values and conditions
 bottom-up, each giving an id, and compiles them into a program:
 
 - values: a column, `column(id)`; a constant, `constant(&rec, row, id)`,
   the value column `id` has in a row laid out by `rec`; an integer,
-  `integer(n)`; an input, `input(n)`; and `add(a, b)` and
-  `subtract(a, b)`;
+  `integer(n)`; an input, `input(n)`; `add(a, b)`, `subtract(a, b)`,
+  `multiply(a, b)`, `divide(a, b)` and `remainder(a, b)`
+  ("Arithmetic" below); and the bitwise ones, `bit_and(a, b)`,
+  `bit_or(a, b)`, `bit_xor(a, b)`, `bit_not(a)`, `shift_left(a, count)`
+  and `shift_right(a, count)` ("Bitwise values" below);
 - conditions: `compare(cmp, a, b)` with `Cmp::Eq`, `Ne`, `Lt`, `Le`,
   `Gt` and `Ge` (`IC_CMP_EQ` and so on), `is_null(a)` and
-  `is_not_null(a)`, joined by `and(x, y)`, `or(x, y)` and `not(x)`;
-- assignments, for an update: `assign(column, value)`, and
+  `is_not_null(a)`, `like(a, pattern)` and `not_like(a, pattern)`
+  ("Patterns" below), `bit_test(test, a, mask)` on a `BIT` column
+  ("The bits of a BIT column" below), `inserts()`, true on a row a
+  write makes ("Programs on a write" below), joined by `and(x, y)`,
+  `or(x, y)` and `not(x)`;
+- assignments, for an update or a write: `assign(column, value)`, and
   `assign_if(column, value, cond)` for one that happens only where its
-  own condition holds;
+  own condition holds. A column is assigned once, or by `assign_if`
+  alone any number of times: those are tried in the order given, so
+  the last whose condition is true stands;
+- checks, for a key operation: `refuse_unless(cond, code)`, a condition
+  the row must meet and the code of your own the operation fails with
+  when it does not, and `refuse_if(cond, code)`, a condition the row
+  must not meet ("Checks" below);
+- outputs: `output(n, value)`, a number the program gives back to the
+  operation that ran it ("Outputs" below);
+- a place to stop, for a scan: `stop_after(cond)`, the row after which
+  a fragment is read no further ("A fragment's last row" below);
 - then `finish(Some(top))`, or `finish(None)` for a program that only
   assigns (`ic_program_builder_finish`,
   `ic_program_builder_finish_no_condition`).
@@ -665,19 +685,675 @@ value that changes between operations belongs in an input.
   shape of the same records that runs it. The inputs are set on each
   operation (`KeyOp::set_input`, `ic_request_set_input`) or on the
   reader (`ScanReader::set_input`, `ic_scan_reader_set_input`).
-- A program goes on key reads, updates and deletes and on scans, and
-  one that assigns only on an update. A program on an insert or a
-  write, through a unique index, or on a scanned row taken over is
-  refused when the operation is defined (`IC_ERROR_NOT_SUPPORTED`,
-  7127).
+- A program goes on key reads, updates, writes and deletes and on
+  scans, and one that assigns only on an update or a write. A program
+  on an insert or on a scanned row taken over is refused when the
+  operation is defined (`IC_ERROR_NOT_SUPPORTED`, 7127).
+- A read, an update and a delete through a unique index take a
+  program as those by primary key do, set on a query made with
+  `create_unique_query` or a shape made with `OpShape::new_unique`
+  (`ic_apid_query_create_unique`, `ic_op_shape_create_unique`): the row
+  is found through the index and the program runs on it, with its
+  checks, its outputs and an update's reads after. A key the index
+  does not hold is 626, as without a program. A program may assign an
+  indexed column, which the update's own values may not: the data node
+  keeps the index, and a value another row has fails with 893. A
+  write through an index is refused with a program as without.
 
 **When the condition does not hold**, a scan passes the row over. A key
-operation is refused: with 6000 where it aborts on error, which rolls
+operation is refused: with 7500 where it aborts on error, which rolls
 its transaction back, and with 626, as if there were no row, where it
 ignores errors. A comparison with a NULL is unknown, as in SQL, and only
 a condition that is true lets the row through. A conditional update is
 a program with a condition only, the new values in the attribute row
 as for any update.
+
+**Checks: codes of your own.** A program's one condition says only
+that the row missed it. A check is a condition with a code of the
+application's own, 6000 to 6999 (`IC_NDB_ERROR_OWN_FIRST` to
+`IC_NDB_ERROR_OWN_LAST`), and a program may have several:
+`b.refuse_unless(cond, code)` (`ic_program_refuse_unless`). They are
+made in the order given, before the program's condition and its
+assignments, and the operation fails with the code of the first its row
+misses, so the application knows which without reading the row. A
+check that is unknown, from a NULL, is missed.
+
+`b.refuse_if(cond, code)` (`ic_program_refuse_if`) is the check the
+other way round: the operation fails with the code if the condition is
+true. The two differ for a NULL. With a `balance` that is NULL,
+`refuse_if(balance < 5)` lets the row through, since it is not known
+to be below 5, and `refuse_unless(balance >= 5)` refuses it, since it
+is not known to be 5 or more. Use the one whose answer for a NULL is
+the one you want.
+
+```rust
+// Take input 1 from val, if the row's code is input 0 and val is enough.
+let mut b = ProgramBuilder::new(&table);
+let code = b.column(code_id);
+let caller = b.input(0);
+let ours = b.compare(Cmp::Eq, code, caller);
+let val = b.column(val_id);
+let amount = b.input(1);
+let enough = b.compare(Cmp::Ge, val, amount);
+b.refuse_unless(ours, 6001);
+b.refuse_unless(enough, 6002);
+let left = b.subtract(val, amount);
+b.assign(val_id, left);
+let take = b.finish(None)?;
+```
+
+```c
+ret = ic_program_refuse_unless(
+    b, ic_program_compare(b, IC_CMP_EQ, ic_program_column(b, code_id),
+                          ic_program_input(b, 0)), 6001);
+ret = ic_program_refuse_unless(
+    b, ic_program_compare(b, IC_CMP_GE, ic_program_column(b, val_id),
+                          ic_program_input(b, 1)), 6002);
+ret = ic_program_assign(
+    b, val_id, ic_program_subtract(b, ic_program_column(b, val_id),
+                                   ic_program_input(b, 1)));
+ret = ic_program_builder_finish_no_condition(b, &take);
+```
+
+A check's code is the operation's error whatever its abort option, and
+the option alone decides what becomes of the transaction: where the
+operation aborts on error the transaction rolls back and says the code,
+where it ignores errors the operation fails alone with it. A row that
+is not there is still 626. The library knows nothing of what a code
+means: every one is a user error, permanent. A code outside the range
+fails the finish (`IC_ERROR_BAD_PROGRAM`). The range is the one NDB
+keeps for applications, all of it, as in the C++ NDB API; the
+library's own code for a missed condition, 7500
+(`IC_NDB_ERROR_CONDITION`), is outside it. Checks are for key operations, reads, updates
+and deletes by primary key or through a unique index: a scan would
+end on such a code, so it refuses a program that has them
+(`IC_ERROR_NOT_SUPPORTED`).
+
+Where the transaction rolls back, every operation of it still waiting
+fails with the code too, as with any error that rolls a transaction
+back. The transaction's error says why it rolled back; the code on
+another operation does not say that operation's own check was missed.
+
+The data node ends a program that runs too long on a row and fails the
+operation with 886, whatever the program would have said. It counts
+what a program runs, a test of a column for more than an instruction on
+registers, up to about 16 000. The builder limits a program's length,
+not what it runs, so it takes programs that come to it: of checks of a
+column against a constant that all pass, 2600 ran and 2700 did not
+(RonDB 26.10.1, 2026-11-23).
+
+**Arithmetic.** `add`, `subtract`, `multiply`, `divide` and
+`remainder` work on integers of 64 bits and stand wherever a value
+does: compared in a condition, or assigned to an integer column of 32
+or 64 bits. A NULL in gives a NULL out. The rows whose `id` input 0
+divides, and `price` raised by input 1 percent:
+
+```rust
+let id = b.column(id_column);
+let by = b.input(0);
+let over = b.remainder(id, by);
+let zero = b.integer(0);
+let divides = b.compare(Cmp::Eq, over, zero);
+
+let price = b.column(price_id);
+let percent = b.input(1);
+let hundred = b.integer(100);
+let part = b.multiply(price, percent);
+let rise = b.divide(part, hundred);
+let raised = b.add(price, rise);
+b.assign(price_id, raised);
+let program = b.finish(Some(divides))?;
+```
+
+```c
+IC_PROGRAM_VALUE over = ic_program_remainder(
+    b, ic_program_column(b, id_column), ic_program_input(b, 0));
+IC_PROGRAM_COND divides = ic_program_compare(
+    b, IC_CMP_EQ, over, ic_program_integer(b, 0));
+IC_PROGRAM_VALUE price = ic_program_column(b, price_id);
+IC_PROGRAM_VALUE part =
+    ic_program_multiply(b, price, ic_program_input(b, 1));
+IC_PROGRAM_VALUE rise =
+    ic_program_divide(b, part, ic_program_integer(b, 100));
+ic_program_assign(b, price_id, ic_program_add(b, price, rise));
+ret = ic_program_builder_finish(b, divides, &program);
+```
+
+- A division is of integers: what is over is dropped, so 45 divided by
+  7 is 6 and -45 by 7 is -6. `remainder` gives what is over, with the
+  sign of what was divided: 3 and -3.
+- A divisor of 0 fails. An integer of 0 fails the finish
+  (`IC_ERROR_BAD_PROGRAM`); a 0 a row or an input gives fails the
+  operation with 887, and ends a scan with it.
+- A result that does not fit 64 bits fails the operation with 854: a
+  sum, a difference or a product too great, and the least signed
+  number divided by -1.
+- A value of an unsigned column is unsigned, so a BIGINT UNSIGNED of
+  18446744073709551615 halved is 9223372036854775807. With a signed
+  value below 0 the result is signed where it is below 0: such a 3
+  times -45 is -135. Integers and inputs are signed.
+- A sum, a product and a division are made even where their answer is
+  not needed: `is_not_null` of a division by an input of 0 fails as
+  any other use of it does.
+
+**Patterns.** `like(column, pattern)` is SQL's LIKE and
+`not_like(column, pattern)` its NOT LIKE, conditions as a comparison is
+one, on a scan's filter or an operation's condition or check. The data
+node does the matching, so rows that do not match are never sent. The
+rows whose `name` starts with `r1`:
+
+```rust
+let name = b.column(name_id);
+let starts = b.like(name, b"r1%");
+let filter = b.finish(Some(starts))?;
+```
+
+```c
+IC_PROGRAM_VALUE name = ic_program_column(b, name_id);
+ret = ic_program_builder_finish(
+    b, ic_program_like(b, name, (const uint8_t *)"r1%", 3), &filter);
+```
+
+- In the pattern `%` stands for any characters, none too, and `_` for
+  exactly one, of one byte or of several. A `\` before `%`, `_` or
+  `\` makes it that character: `100\%` matches `100%` only. There is
+  no choosing another escape character.
+- The column is one of characters or of bytes: `CHAR`, `VARCHAR`,
+  `BINARY` and `VARBINARY` of any length. Another kind, a `TEXT` or a
+  `BLOB` among them, fails the finish (`IC_ERROR_NOT_SUPPORTED`), as a
+  value that is no column does.
+- The pattern is bytes in the column's character set, with no length
+  before them, and is copied. UTF-8 is right for a `utf8mb4` column,
+  and for any column while the pattern is ASCII.
+- The column's collation says which characters are the same, as in
+  MySQL: under `utf8mb4_general_ci` the pattern `r1%` matches `R12` and
+  `SMORGAS` matches `smörgås`; a `VARBINARY` matches byte for byte.
+- The spaces a `CHAR` is filled with are no part of its value: `abc`
+  matches a `CHAR(6)` holding `abc`, and `abc   ` does not.
+  The zero bytes a `BINARY` is filled with are part of it, as in
+  MySQL: `ab` does not match a `BINARY(4)` holding `ab`, and `ab%`
+  does.
+- A NULL column is unknown to both, so neither `like` nor `not_like`
+  finds its row; `is_null` does.
+- A pattern is not empty (`IC_ERROR_BAD_PROGRAM` at the finish): for
+  the rows whose column is empty, compare it with an empty constant.
+  It is 65 535 bytes at most.
+
+**The bits of a BIT column.** A `BIT` column does not go into a
+register, so its bits are tested where it lies, against a mask:
+`bit_test(test, column, mask)` is a condition, and `test` one of
+
+| `BitTest` | C | true where |
+|---|---|---|
+| `AllSet` | `IC_BITS_ALL_SET` | every bit of the mask is set in the column |
+| `NotAllSet` | `IC_BITS_NOT_ALL_SET` | some bit of the mask is not set |
+| `NoneSet` | `IC_BITS_NONE_SET` | no bit of the mask is set |
+| `AnySet` | `IC_BITS_ANY_SET` | some bit of the mask is set |
+
+The mask is a `constant` of the column, or of another `BIT` column of
+its length: fill the column in a row as you fill it to write, and the
+bits set there are the mask. In SQL the four are `(c & m) = m`,
+`(c & m) <> m`, `(c & m) = 0` and `(c & m) <> 0`.
+
+- Only a `BIT` column is tested so (`IC_ERROR_NOT_SUPPORTED` at the
+  finish for another). The bits of an integer column are tested with
+  the bitwise values and a comparison.
+- A NULL column is unknown to all four, and so is a NULL mask: `not`
+  of a test does not find the row either; `is_null` does.
+- A mask of no bits is a mask: every column has all of its bits, and
+  none of them.
+
+**Outputs.** A program can give numbers back: what it worked out on
+the row, at the data node, without the columns it came from being
+read. There are 16 outputs, 0 to 15, each a 64-bit integer.
+`output(n, value)` (`ic_program_output`) gives output `n` a value once
+the program's condition has passed.
+
+```rust
+// Where val > 50: output 0 = val * 3, and val = val + 1.
+let v = b.column(val);
+let fifty = b.integer(50);
+let top = b.compare(Cmp::Gt, v, fifty);
+let three = b.integer(3);
+let thrice = b.multiply(v, three);
+b.output(0, thrice);
+let one = b.integer(1);
+let more = b.add(v, one);
+b.assign(val, more);
+let program = b.finish(Some(top))?;
+```
+
+What ran the program has them afterwards:
+
+| Ran by | Read with | In C |
+|---|---|---|
+| a query, by key | `query.output(n)` once it has completed | `ic_apid_query_output` |
+| a scan on a connection | `conn.scan_output(scan, n)`, for the row last read | `ic_apid_scan_output` |
+| a `KeyOp` of a request | `op.output(n)` after the run | `ic_request_output` |
+| a `ScanReader` | `reader.output(n)`, for the row last read | `ic_scan_reader_output` |
+
+Each gives `None` (false in C) for an output the program does not
+write, before there is a row, and for an operation that failed or
+whose row the program refused. A read, an update, a delete and a scan
+all take a program with outputs; nothing is set on the operation to
+ask for them.
+
+- The outputs are worked out before the assignments, so a column read
+  for one is as the row had it. What an update left is read with reads
+  after, as before.
+- A value that is NULL is no output: the program fails (878). Test it
+  with `is_null` in the condition, or give the output from a column
+  that is never NULL.
+- An output is given once in a program, and its number is 0 to 15
+  (`IC_ERROR_BAD_PROGRAM` at the finish).
+- `Program::outputs()` (`ic_program_outputs`) says which a program
+  writes, a bit each.
+- Each output costs three words in the reply, for each row.
+
+**Programs on a write.** A write updates the row if it is there and
+inserts it if it is not, and a program on one has two ways to go.
+
+- As it stands, the program runs only where the row is there, as on an
+  update: its condition can refuse the write, its assignments are
+  made, and the write's own values are written after them. Where the
+  row is not there the program is left out altogether: the row is
+  inserted with the write's values, whatever the program's condition
+  would have said.
+- With `program_on_insert` (`WriteKeyArgs::program_on_insert`,
+  `KeyOp::set_program_on_insert`; in C the field of
+  `IC_WRITE_KEY_ARGS` and `ic_request_set_program_on_insert`), the
+  program runs on the row the write inserts too. It finds that row
+  filled with its columns' defaults, NULL where a column has none; the
+  write's own values go in after the program, as on an update. A
+  program that refuses there leaves no row.
+
+`inserts()` (`ic_program_inserts`) tells the two rows apart: true on a
+row the write makes, false on one it found, and never unknown. A
+counter that starts at its first step:
+
+```rust
+// val = input 0 on a new row, val + input 0 on one that was there
+let mut b = ProgramBuilder::new(&table);
+let val = b.column(val_id);
+let step = b.input(0);
+let sum = b.add(val, step);
+let is_new = b.inserts();
+let was_there = b.not(is_new);
+b.assign_if(val_id, step, is_new);
+b.assign_if(val_id, sum, was_there);
+let counter = b.finish(None)?;
+query.set_program(Some(&counter))?;
+query.set_input(0, 5)?;
+let args = WriteKeyArgs {
+  kind: WriteKind::Write,
+  program_on_insert: true,
+  ..WriteKeyArgs::default()
+};
+conn.write_key(qid, tid, &args)?;
+```
+
+```c
+IC_PROGRAM_VALUE val = ic_program_column(b, val_id);
+IC_PROGRAM_VALUE step = ic_program_input(b, 0);
+IC_PROGRAM_COND is_new = ic_program_inserts(b);
+ret = ic_program_assign_if(b, val_id, step, is_new);
+ret = ic_program_assign_if(b, val_id, ic_program_add(b, val, step),
+                           ic_program_not(b, is_new));
+ret = ic_program_builder_finish_no_condition(b, &counter);
+ret = ic_apid_query_set_program(conn, query, counter);
+ret = ic_apid_query_set_input(conn, query, 0, 5);
+
+ic_write_key_args_init(&args, sizeof(args));
+args.kind = IC_WRITE_KIND_WRITE;
+args.program_on_insert = 1;
+ret = ic_apid_conn_write_key(conn, query, trans, &args);
+```
+
+- The write's attribute row must hold the key columns as well as the
+  values, as for any write: they are what the insert is made of. Leave
+  out of it the columns the program assigns, or the write's value goes
+  in over the program's.
+- A column the program reads on a new row holds its default. Without a
+  default it is NULL: a sum with it is NULL, and a comparison unknown.
+- The instructions that work in memory ("Memory" below) do so on a new
+  row too: a column read into memory is its default, or NULL, and
+  `write_column_from_memory` puts a whole column into the row that is
+  made. `append_column_from_memory` is for a row that is there: on a
+  new row the write fails with 888 and makes no row. Leave
+  `write_column_part` to rows that are there as well: a new row's
+  column is NULL unless it has a default, and that instruction is not
+  for a NULL column.
+- A `NOT NULL` column with no default must be given a value, by the
+  write or by the program, or the insert fails.
+- Without `program_on_insert`, a write that inserted read nothing once
+  it had: its outputs are none (`output(n)` gives `None`), its columns
+  read after are not filled, and `result_len()` is 0. With it, both
+  come back as on an update.
+- `inserts()` is false wherever the program is not running on a new
+  row: on an update, a read, a delete or a scan, and on a write
+  without `program_on_insert`.
+- A constant that `assign` always assigns, with no condition, is not
+  worked out by the program: it is written after it, with the write's
+  values, and so would go into an inserted row even where the program
+  is left out. A write with such a program must ask for
+  `program_on_insert` (`IC_ERROR_NOT_SUPPORTED` when the operation is
+  defined otherwise); or put the constant in the write's own row.
+- Only a write with a program can ask for `program_on_insert`
+  (`IC_ERROR_NOT_SUPPORTED` when the operation is defined). An insert
+  takes no program at all, and neither does a write through a unique
+  index.
+
+**A fragment's last row.** A scan that has found what it looks for
+need not read the rest: `stop_after(cond)` (`ic_program_stop_after`)
+names the row to stop after. The first row of a fragment that passes
+the program's condition and has `cond` true is returned, and the data
+node reads that fragment no further.
+
+```rust
+// The rows whose val is not 3, up to the first whose id is 150 or more.
+let v = b.column(val);
+let three = b.integer(3);
+let top = b.compare(Cmp::Ne, v, three);
+let i = b.column(id);
+let from = b.integer(150);
+let stop = b.compare(Cmp::Ge, i, from);
+b.stop_after(stop);
+let filter = b.finish(Some(top))?;
+```
+
+- It stops a fragment, not the scan. The other fragments go on, each
+  to a last row of its own, so a scan of a table of eight partitions
+  may return eight such rows. Where one row is wanted, scan one
+  partition (`ScanArgs::partition`, or a range that fixes it), or
+  count the rows yourself and close the scan.
+- The row that stops a fragment is returned: there is no stopping at a
+  row that is not. The condition is tested only on rows that pass the
+  program's own, so a row the filter refuses stops nothing.
+- A fragment has its rows in no order you can count on in a table
+  scan. In a scan of an ordered index each fragment has them in the
+  index's order, so "up to the first id of 150 or more" means what it
+  says there.
+- A condition that is unknown, from a NULL, does not stop it.
+- A program has one such condition (`IC_ERROR_BAD_PROGRAM` at the
+  finish for a second).
+- A key operation runs the program as if this were not said: the
+  condition is not worked out there, so it cannot fail one.
+- A continuous scan does not take the program
+  (`IC_ERROR_NOT_SUPPORTED` when it is started): RonDB 26.10 aborts
+  the data node on it. `Program::stops()` (`ic_program_stops`) says
+  whether a program is one.
+
+**Bitwise values.** `bit_and`, `bit_or`, `bit_xor`, `bit_not`,
+`shift_left` and `shift_right` work on integers of 64 bits, as the sums
+do, and stand wherever a value does: compared in a condition, or
+assigned to an integer column of 32 or 64 bits. A NULL in gives a NULL
+out. The rows whose `flags` have every bit of input 0:
+
+```rust
+let flags = b.column(flags_id);
+let mask = b.input(0);
+let masked = b.bit_and(flags, mask);
+let all_set = b.compare(Cmp::Eq, masked, mask);
+let filter = b.finish(Some(all_set))?;
+```
+
+```c
+IC_PROGRAM_VALUE flags = ic_program_column(b, flags_id);
+IC_PROGRAM_VALUE mask = ic_program_input(b, 0);
+IC_PROGRAM_VALUE masked = ic_program_bit_and(b, flags, mask);
+ret = ic_program_builder_finish(
+    b, ic_program_compare(b, IC_CMP_EQ, masked, mask), &filter);
+```
+
+- A shift's count is 0 to 63. An integer that is not fails the finish
+  (`IC_ERROR_BAD_PROGRAM`); a count a row or an input gives that is not
+  fails the operation with 891.
+- A shift right keeps the sign of a signed value, so -12 shifted by 2
+  is -3. A value of an unsigned column is unsigned, and is filled with
+  zeros. The count's sign counts as the value's does: a signed value
+  shifted by a count from an unsigned column is taken as unsigned and
+  filled with zeros too, so -12 shifted by such a 2 is
+  0x3FFFFFFFFFFFFFFD. Integers and inputs are signed.
+- A shift is made even where its answer is not needed: `is_not_null` of
+  a shift by a count that is none fails as any other use of it does.
+- `bit_not` inverts all 64 bits: of 12 it gives -13.
+
+**Instructions: programs with loops.** What a condition and its
+assignments cannot say, a loop first of all, is written an instruction
+at a time with an `InstructionBuilder` (`ic_instructions_create`). You
+say what goes into which of eight registers, numbered 0 to 7, where the
+labels stand, and which instruction jumps to which. Its `finish` gives
+a program as the other builder's, set on a query, a scan or a shape the
+same way, with the same inputs.
+
+- registers: `read_column(reg, column)` for an integer column,
+  `read_input(reg, n)`, `set_integer(reg, value)`, `set_null(reg)`;
+  `add(dest, a, b)`, `subtract(dest, a, b)`, and
+  `add_integer(dest, src, k)` and `subtract_integer(dest, src, k)` for
+  a constant up to 65535 in one instruction; `multiply`, `divide` and
+  `remainder` (`dest, a, b`) and their `_integer` forms the same way,
+  a division by an integer of 0 failing the finish;
+- bits: `bit_and`, `bit_or`, `bit_xor` (`dest, a, b`), each with an
+  `_integer` form as the sums have, `bit_not(dest, src)`, and
+  `shift_left` and `shift_right` by a register's count or, as
+  `shift_left_integer` and `shift_right_integer`, by a count of 0 to
+  63;
+- `write_column(column, reg)` into an integer column of 32 or 64 bits,
+  on an update or a write only;
+- `load_op_type(reg)`: what the operation is doing to the row, as
+  "Programs on a write" has it: `IC_OP_TYPE_INSERT` (2) on a row a
+  write makes, `IC_OP_TYPE_UPDATE` (1) on one a write or an update
+  found. It is what `inserts()` tests;
+- labels: `label()` makes one, `place(label)` puts it before the next
+  instruction, once. A label is good in the builder that made it and
+  refused in another;
+- jumps: `jump(label)`, `jump_if(cmp, a, b, label)` on two registers,
+  `jump_if_null(reg, label)` and `jump_if_value(reg, label)`. A jump to
+  a label placed before it goes backwards, which is a loop;
+- patterns: `jump_if_like(column, pattern, label)` and
+  `jump_if_not_like(column, pattern, label)`, on a column of characters
+  or of bytes and not on a register, the pattern as "Patterns" has it.
+  A NULL column takes neither jump and goes on;
+- columns compared where they are, of any type, a string, a decimal or
+  a date among them, which no register holds:
+  `jump_if_column(cmp, column, rec, row, label)` compares the column
+  with its own value in `row`, a row you have filled as you fill one
+  to write, laid out by `rec`; the value is copied when the instruction
+  is written. `jump_if_columns(cmp, a, b, label)` compares two columns
+  of one type, length, precision, scale and collation. Both read the
+  column first, so `Cmp::Lt` jumps where the column is the lesser, and
+  characters compare by the column's collation. A NULL column goes on
+  and does not jump, whatever the comparison; a NULL value in the row
+  is refused at the finish. `jump_if_column_null(column, label)` and
+  `jump_if_column_value(column, label)` tell a NULL column from one
+  that holds a value;
+- the bits of a `BIT` column: `jump_if_bits(test, column, rec, row,
+  label)`, the mask the column's value in `row`, the tests those of
+  "The bits of a BIT column". A NULL column goes on;
+- `copy(dest, src)`, a register into another, NULL or unsigned as it
+  is; and `jump_if_integer(cmp, reg, k, label)`, a register compared
+  with an integer of 0 to 63 in one instruction, where `jump_if` needs
+  the integer in a register of its own;
+- outputs: `write_output(n, reg)`, output `n` = the register, as
+  "Outputs" has them and read back the same ways. The operation reads
+  back every output the program has an instruction for, so write each
+  on every way through the program that accepts: one left unwritten
+  fails the operation (946). A NULL register fails the program (878);
+- memory: "Memory" below;
+- endings: `accept()`; `accept_last()`, the row passed as its
+  fragment's last, as "A fragment's last row" has it, and as `accept()`
+  on a key operation; `refuse()`, as a missed condition, 7500 or 626
+  by the abort option and a row passed over in a scan; and
+  `refuse_with(code)` with a code of your own, 6000 to 6999, on key
+  operations only.
+
+This one sets `w` to `val` times `n` by adding, and refuses a negative
+`n` with 6001:
+
+```rust
+let mut b = InstructionBuilder::new(&table);
+let (again, done, negative) = (b.label(), b.label(), b.label());
+b.read_column(0, val_id);      // r0 = val
+b.read_column(1, n_id);        // r1 = n
+b.set_integer(2, 0);           // r2 = the sum
+b.set_integer(3, 0);           // r3 = the turns done
+b.jump_if(Cmp::Lt, 1, 3, negative);
+b.place(again);
+b.jump_if(Cmp::Ge, 3, 1, done);
+b.add(2, 2, 0);
+b.add_integer(3, 3, 1);
+b.jump(again);                 // backwards
+b.place(done);
+b.write_column(w_id, 2);
+b.accept();
+b.place(negative);
+b.refuse_with(6001);
+let program = b.finish()?;
+```
+
+```c
+IC_INSTRUCTION_BUILDER *b;
+ret = ic_instructions_create(table, &b);
+IC_PROGRAM_LABEL again = ic_instructions_label(b);
+IC_PROGRAM_LABEL done = ic_instructions_label(b);
+IC_PROGRAM_LABEL negative = ic_instructions_label(b);
+ic_instructions_read_column(b, 0, val_id);
+ic_instructions_read_column(b, 1, n_id);
+ic_instructions_set_integer(b, 2, 0);
+ic_instructions_set_integer(b, 3, 0);
+ic_instructions_jump_if(b, IC_CMP_LT, 1, 3, negative);
+ic_instructions_place(b, again);
+ic_instructions_jump_if(b, IC_CMP_GE, 3, 1, done);
+ic_instructions_add(b, 2, 2, 0);
+ic_instructions_add_integer(b, 3, 3, 1);
+ic_instructions_jump(b, again);
+ic_instructions_place(b, done);
+ic_instructions_write_column(b, w_id, 2);
+ic_instructions_accept(b);
+ic_instructions_place(b, negative);
+ic_instructions_refuse_with(b, 6001);
+ret = ic_instructions_finish(b, &program);
+ic_instructions_free(b);
+```
+
+The library checks what it can when the program is finished: registers,
+inputs, columns and codes that are what they must be, every label a
+jump goes to placed, and a last instruction that is an ending or a
+jump (`IC_ERROR_BAD_PROGRAM`, `IC_ERROR_NO_SUCH_FIELD`,
+`IC_ERROR_NOT_SUPPORTED`, and `IC_ERROR_CONDITION_TOO_COMPLEX` for one
+too long). The rest is the program's own to get right, and the data
+node says so where it is not:
+
+- a register holds nothing to count on before the program puts
+  something there, and a column read into one may be NULL. Comparing a
+  NULL register fails the operation with 878: test it first with
+  `jump_if_null`;
+- a loop that does not end, or runs too long, fails the operation with
+  886, and a scan ends with it. Each turn of the loop above is four
+  instructions: 3996 turns ran and 3997 did not (RonDB 26.10.1,
+  2026-11-24).
+
+**Memory.** A program written by instructions has 65 536 bytes of
+memory of its own, for each row anew and not zeroed, that it reads
+columns of bytes into, works on a register at a time, and writes
+columns from. A place in it is a number of bytes from its start, in a
+register or, for a load and a store, in the instruction.
+
+- `read_column_to_memory(column, at, size)` reads a column whole. Its
+  bytes stand 4 bytes after the place in R`at`, which is a multiple of
+  4 and at most 32 968; the 4 bytes before them are the data node's.
+  R`size` is how many, and NULL for a NULL column. They are the bytes
+  the data node keeps: a `VARBINARY` or `VARCHAR` of up to 255 bytes
+  has one length byte first, a longer one two, the low one first, and
+  a `BINARY`, a `CHAR` and an integer have none. So an `abcde` read to
+  place 0 is `05 61 62 63 64 65` from byte 4 on, and its size 6;
+- `read_column_part(column, at, from, count, size)` reads R`count`
+  bytes, 1 or more, from byte R`from` on, the length bytes being the
+  first. R`size` is how many were read, fewer where the column ends
+  before, and NULL for a NULL column and past the column's end. An
+  integer column has no parts (875). **On RonDB 26.10.1 a column with
+  length bytes is read from its first byte whatever R`from` says**,
+  with the size that the part asked for would have; a `BINARY` and a
+  `CHAR` are read as asked;
+- `load(width, dest, offset)` and `load_at(width, dest, at)` put 1, 2,
+  4 or 8 bytes of memory into a register, `MemoryWidth::U8`, `U16`,
+  `U32` and `I64` (`IC_MEMORY_U8` and so on): the first three give an
+  unsigned value and the last a signed one;
+- `store(width, offset, src)` and `store_at(width, at, src)` put a
+  register into memory. 1, 2 and 4 bytes are of an unsigned register
+  and 8 of a signed one, and another kind fails the operation with 878,
+  as a NULL does. `set_integer` and an input make a signed register; a
+  load of 1, 2 or 4 bytes and a column that is `UNSIGNED` make an
+  unsigned one, and a signed value that is not below 0 added to an
+  unsigned one is unsigned. `store_register(offset, src)` stores the 8
+  bytes of either kind;
+- `copy_to_memory(at, size, bytes)` puts 1 to 32 632 bytes of your own
+  there, which go with the program, and their number into R`size`;
+  `zero_memory(at, size)` zeroes R`size` bytes;
+- `load_size(dest, at)` reads two length bytes as a number, and
+  `store_size(at, size)` writes a number of 1 or more as two;
+- `write_column_from_memory(column, at, size)` makes the column the
+  R`size` bytes that stand 4 bytes after R`at`, a multiple of 4: the
+  bytes as the data node keeps them, length bytes first where the
+  column has them, and R`size` counting those too. A size of 0 makes
+  it NULL, and more than the column holds fails with 842. The 4 bytes
+  at R`at` are written over;
+- `append_column_from_memory(column, at, size)` appends to a column
+  with length bytes. What is appended stands 8 bytes after R`at` with
+  length bytes of its own before it, as the column has them, and
+  R`size` counts both: to append `!?` to a `VARBINARY(40)`, the bytes
+  `02 21 3F` and a size of 3;
+- `write_column_part(column, at, size, from)` writes R`size` bytes
+  that stand 8 bytes after R`at`, these with no length bytes, into a
+  column with length bytes from its byte R`from` on, the column's
+  length bytes counted in R`from`. The column grows where they go past
+  its end.
+
+The three that write make the program one for updates only, as
+`write_column` does. A place that is not in memory, or no multiple of 4
+where one is asked for, fails the operation with 877.
+
+**Two things a program must see to itself on RonDB 26.10.1, since the
+data node does not and stops, with every other data node that then
+reads the row, at a restart too:**
+
+- **what `append_column_from_memory` appends must fit the column.** An
+  append that makes the column longer than it may be is taken, and the
+  next read of the row stops the data node. Read the column's length
+  bytes first and compare;
+- **`write_column_part` is not for a NULL column.** Both data nodes of
+  a test cluster stopped at the commit. Test with
+  `read_column_to_memory`, whose size is then NULL, and write the
+  column whole where it is.
+
+An append to a NULL column fails with 829, of nothing with 843, and to
+a column of a fixed size with 841, none of which does harm. A place in
+a register is not checked for being below 0 by every instruction: a
+load or a store at such a place reads or writes outside the program's
+memory. Keep places 0 or more.
+
+This appends a line to a `VARBINARY(300)` log where it fits, and
+refuses with 6040 where it does not:
+
+```rust
+let line = b"\x05\x00 done";              // two length bytes, 5 bytes
+let mut b = InstructionBuilder::new(&table);
+let (room, full) = (b.label(), b.label());
+b.set_integer(0, 0);
+b.read_column_to_memory(log_id, 0, 1); // r1 = its bytes, or NULL
+b.jump_if_null(1, full);
+b.set_integer(2, 302 - 5);             // the most it may be before
+b.jump_if(Cmp::Le, 1, 2, room);
+b.place(full);
+b.refuse_with(6040);
+b.place(room);
+b.set_integer(0, 400);                 // a place of its own
+b.set_integer(3, 408);                 // 8 bytes after it
+b.copy_to_memory(3, 4, line);          // r4 = 7
+b.append_column_from_memory(log_id, 0, 4);
+b.accept();
+let program = b.finish()?;
+```
 
 **Reading after an update.** An update can read columns back after its
 program has run, into a row of their own laid out by a record of their
@@ -702,8 +1378,9 @@ for the table its builder was made over, and is refused on another's
 operations (`IC_ERROR_BAD_PROGRAM`).
 
 The `conditional_update` example runs an optimistic update, once
-committed and once refused with 6000, a counter read back after its
-update, and a scan with a filter.
+committed and once refused with 7500, a counter read back after its
+update, a scan with a filter, and an update with two checks, refused
+with 6001 and with 6002 and then committed.
 
 ## 7. AUTO_INCREMENT and tables without a primary key
 
@@ -983,7 +1660,23 @@ in the `pipeline` example's statics.
 
 An error is a code. 7000 and up are iClaustron's own; small positive
 codes are the operating system's; the rest are NDB's, as the data nodes
-report them. Each has:
+report them.
+
+| Codes | Whose |
+|---|---|
+| 1 to about 130 | the operating system's |
+| up to 5999, and 20000 to 21999 | NDB's: the data nodes', the C++ NDB API's and the management server's |
+| 6000 to 6999 | yours: what a program's checks refuse with (section 6). NDB keeps this range for applications and so does iClaustron |
+| 7000 to 7499 | iClaustron's own, raised in the library: `IC_ERROR_*`, 7000 to 7166 so far |
+| 7500 to 7599 | iClaustron's too, but given back by a data node: the codes the library puts in a program for the data node to refuse a row with. One so far, 7500 (`IC_NDB_ERROR_CONDITION`), a row that missed its program's condition |
+
+No error of a data node, of the management server or of a MySQL server
+is in the 7000s, so a code there is always iClaustron's. (A data node
+that stops says why with a number of its own, and two of those are
+7200 and 7400; they are in its log, never an operation's error, and
+iClaustron uses neither.)
+
+Each error has:
 
 - a **category**: `User` (the request was wrong: no such row, a
   duplicate key), `Internal`, or `External` (a node failure, an
@@ -1008,7 +1701,19 @@ asked for once it has completed.
 | 626 | no row with that key; or a program's condition did not hold, on an operation that ignores errors | user |
 | 630 | a row with that key is there already | user |
 | 893 | the row would break a unique index; the error data names it | user |
-| 6000 | a program's condition did not hold, on an operation that aborts on error | user |
+| 829 | a program appended to a column that is NULL, or wrote bytes that are no value of the column | user |
+| 841 | a program appended to a column of a fixed size | user |
+| 842 | a program wrote more bytes than the column holds | user |
+| 843 | a program appended nothing to a column | user |
+| 854 | a program worked out a number that does not fit 64 bits | user |
+| 875 | a program read or wrote a part of no bytes, or of an integer column | user |
+| 877 | a program named a place that is not in its memory | user |
+| 878 | a program compared a register that was NULL | user |
+| 886 | a program ran too long on a row and the data node ended it | user |
+| 887 | a program divided by 0 | user |
+| 891 | a program shifted by a count of bits that is not 0 to 63 | user |
+| 6000–6999 | the row missed a check of a program, which refused it with this code of the application's own | user |
+| 7500 | a program's condition did not hold, on an operation that aborts on error (`IC_NDB_ERROR_CONDITION`) | user |
 | 241, 283, 284, 709, 710, 723 | the table or index changed or went since it was bound | user: bind again |
 | 266 | a lock wait timed out, probably a deadlock | temporary |
 | 274, 296 | a scan waited too long for a lock; a scan's batch was kept too long | temporary |
@@ -1106,11 +1811,9 @@ transaction that goes to a cluster with no started node fails with
 
 ## 13. What is not done yet
 
-- Programs are the basic set: comparisons, IS NULL, AND, OR and NOT,
-  adding and subtracting integers, and assignments with a condition of
-  their own, with at most eight registers at once (section 6); none on
-  inserts or writes, through a unique index, or on a row a scan hands
-  over.
+- Programs (section 6) have at most eight registers at once, and no
+  subroutines; none runs on an insert, on a write through a unique
+  index, on a row with blob values, or on a row a scan hands over.
 - Inserts do not fill an AUTO_INCREMENT column by themselves: the
   application asks for the value (section 7).
 - Rows a scan has locked are taken over on a connection only, not

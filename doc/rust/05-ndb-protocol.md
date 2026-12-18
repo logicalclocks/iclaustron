@@ -800,7 +800,8 @@ simple, 9 queue on redo, 10 execute, 11 start transaction, 12–13 abort
 option, 14 scan takeover, 15 interpreted, 16–18 COLUMN_DATA_ORD words in
 signal (0 for long form), 19 reorg, and RonDB additions 20
 read-committed-base, 21 no-wait, 22 batch-safe, 23 batch-unsafe, 24
-pass-queueing, plus replica-applier, TTL and ring-buffer flags.
+pass-queueing, 27 run an interpreted write's program on an insert too
+(§9.5), plus replica-applier, TTL and ring-buffer flags.
 iClaustron documents bits 0–15 in prose in `ic_apid_handle_messages.ic`
 under the name `NDB_PRIM_KEYREQ`; the stock signal and the RonDB bits
 above supersede it.
@@ -1104,6 +1105,23 @@ integration group `uk`, unless marked otherwise:
   through an index from the key row, so it cannot change them; we refuse
   such an update outright, and an insert or write through an index as
   before.
+- **Programs** (2026-12-16). An index request carries a program as a
+  key request does: flag bit 15 and the column section in its five
+  parts (§9.5). The coordinator reads the index's row with a request
+  of its own and then sends the operation on the table with the flags
+  word and the column section it was given, as `executeIndexOperation`
+  in `DbtcMain.cpp` has it, so the program, its inputs, the final
+  updates and the final reads all reach the row. The reference's
+  client sends an interpreted update and delete through an index and
+  refuses an interpreted write with 4200 (`NdbIndexOperation.cpp`).
+  Seen live on 26.10.1, the integration group `uidx`: an update, a
+  delete and a read of each kind through an index, each with a
+  condition, checks, outputs and for the update reads after; a
+  refusal comes back with the program's code, 7500 or one of the
+  application's own, under both abort options, and a key the index
+  does not hold with 626. A program that assigns the indexed column
+  moves the row in the index: it is found by the new value and no
+  longer by the old one, and a value another row has gives 893.
 - Out of index operation records gives 288 (not seen live).
 
 ### 6.9 A reply that never comes (4012)
@@ -2471,34 +2489,50 @@ basic interpreter of phase 9.1 needs these:
 | 25 | `JUMP_IF_COLUMN_VALUE` | jump if it is not NULL |
 | 26 | `TEST_COLUMN_PARAM` | as 23, against a parameter |
 | 27 | `TEST_COLUMN_COLUMN` | as 23, against another column of the row |
+| 28, 29 | `SHIFT_LEFT`, `SHIFT_RIGHT` | R3 = R1 shifted by R2 bits (phase 11.7) |
+| 30, 31 | `MULTIPLY`, `DIVIDE` | R3 = R1 × R2, R1 ÷ R2 (phase 11.8) |
+| 32, 33, 34 | `BIT_AND`, `BIT_OR`, `BIT_XOR` | R3 = R1 with R2, bit by bit (phase 11.7) |
+| 35 | `REMAINDER` | R3 = what is over of R1 ÷ R2 (phase 11.8) |
+| 36 | `BIT_NOT` | R3 = R1 with every bit inverted (phase 11.7) |
 | 71 | `ADD_IMM` | R3 = R1 + the field |
 | 72 | `SUBTRACT_IMM` | R3 = R1 − the field |
+| 92, 93 | `SHIFT_LEFT_IMM`, `SHIFT_RIGHT_IMM` | R3 = R1 shifted by the field's bits (phase 11.7) |
+| 94, 95 | `MULTIPLY_IMM`, `DIVIDE_IMM` | R3 = R1 × the field, R1 ÷ the field (phase 11.8) |
+| 96, 97, 98 | `BIT_AND_IMM`, `BIT_OR_IMM`, `BIT_XOR_IMM` | R3 = R1 with the field (phase 11.7) |
+| 99 | `REMAINDER_IMM` | R3 = what is over of R1 ÷ the field (phase 11.8) |
 | 121 | `READ_INPUT` | R1 = the input in the field, one of 16 opaque 8-byte values (§9.5) |
+
+Memory and small integers (phases 11.10 to 11.12):
+
+| # | Our name | What it does |
+|---|---|---|
+| 47 | `READ_COLUMN_PART` | R4 bytes of the column in bits 19–31, from its byte R2 on, into memory at R1; R3 = the bytes read |
+| 48 | `READ_COLUMN_TO_MEMORY` | the column in the field into memory at R1; R3 = its bytes |
+| 49–52 | `LOAD_8`, `LOAD_16`, `LOAD_32`, `LOAD_64` | R1 = memory at the field: unsigned 8, 16 or 32 bits, or signed 64 |
+| 53–56 | `STORE_8`, `STORE_16`, `STORE_32`, `STORE_64` | memory at the field = R1, in those sizes |
+| 57 | `WRITE_COLUMN_FROM_MEMORY` | the column in the field = R2 bytes of memory at R1 |
+| 58 | `APPEND_COLUMN_FROM_MEMORY` | R2 bytes of memory at R1 appended to it |
+| 59 | `COPY_TO_MEMORY` | the field's bytes, in the words after, to memory at R1; R2 = their number |
+| 60 | `LOAD_SIZE` | R2 = the two bytes of memory at R1, a length |
+| 61 | `LOAD_OP_TYPE` | R1 = the type of the operation on the row, never NULL: 2 an insert, 1 an update (§9.5) |
+| 62 | `STORE_REGISTER` | 8 bytes of memory at the field = R1 |
+| 76–81 | `JUMP_IF_EQ_IMM`, `_NE_IMM`, `_LT_IMM`, `_LE_IMM`, `_GT_IMM`, `_GE_IMM` | jump if R1 compares so with bits 9–14 (0 to 63) |
+| 113–116 | `LOAD_8_AT` … `LOAD_64_AT` | R2 = memory at R1 |
+| 117–120 | `STORE_8_AT` … `STORE_64_AT` | memory at R2 = R1 |
+| 122 | `WRITE_COLUMN_PART` | R2 bytes of memory at R1 into the column in the field, from its byte R3 on |
+| 123 | `WRITE_OUTPUT` | the output in the field, one of 16, = R1 (§9.5) |
+| 124 | `STORE_SIZE` | the two bytes of memory at R1 = R2, a length |
+| 125 | `ZERO_MEMORY` | R2 bytes of memory at R1 = 0 |
 
 Described, for later:
 
 | # | Our name | What it does |
 |---|---|---|
-| 28, 29 | `SHIFT_LEFT`, `SHIFT_RIGHT` | R3 = R1 shifted by R2 bits |
-| 30–35 | `MULTIPLY`, `DIVIDE`, `BIT_AND`, `BIT_OR`, `BIT_XOR`, `REMAINDER` | R3 = R1 with R2 |
-| 36 | `BIT_NOT` | R3 = R1 inverted |
+| 30, 31, 35 | `MULTIPLY`, `DIVIDE`, `REMAINDER` | R3 = R1 with R2 |
 | 45 | `SET_DOUBLE` | R1 = the double in the next two words |
-| 48 | `READ_COLUMN_TO_MEMORY` | a column into memory |
-| 49–52 | `LOAD_8`, `LOAD_16`, `LOAD_32`, `LOAD_64` | R1 = memory at the field: unsigned 8, 16 or 32 bits, or signed 64 |
-| 53–56 | `STORE_8`, `STORE_16`, `STORE_32`, `STORE_64` | memory at the field = R1, in those sizes |
-| 57 | `WRITE_COLUMN_FROM_MEMORY` | a column = R2 bytes of memory at R1 |
-| 58 | `APPEND_COLUMN_FROM_MEMORY` | the same appended to a column |
-| 59 | `COPY_TO_MEMORY` | bytes from the program to memory at R1 |
-| 62 | `STORE_REGISTER` | 8 bytes of memory at the field = R1 |
-| 76–81 | `JUMP_IF_EQ_IMM`, `_NE_IMM`, `_LT_IMM`, `_LE_IMM`, `_GT_IMM`, `_GE_IMM` | jump if R1, unsigned, compares so with bits 9–14 (0 to 63) |
-| 92–99 | `SHIFT_LEFT_IMM`, `SHIFT_RIGHT_IMM`, `MULTIPLY_IMM`, `DIVIDE_IMM`, `BIT_AND_IMM`, `BIT_OR_IMM`, `BIT_XOR_IMM`, `REMAINDER_IMM` | R3 = R1 with the field (a shift below 64) |
-| 113–116 | `LOAD_8_AT` … `LOAD_64_AT` | R2 = memory at R1 |
-| 117–120 | `STORE_8_AT` … `STORE_64_AT` | memory at R2 = R1 |
-| 123 | `WRITE_OUTPUT` | the output in the field, one of 16, = R1 |
-| 125 | `ZERO_MEMORY` | memory zeroed, R1 and R2 the size and the offset |
 
-Not described, for now or for pushed joins: 37, 38–44, 46, 47, 60,
-61, 63, 65–70, 73–75, 82, 83, 101, 122 and 124. Unused: 0, 84–86,
+Not described, for now or for pushed joins: 37, 38–44, 46,
+63, 65–70, 73–75, 82, 83 and 101. Unused: 0, 84–86,
 88, 89, 100, 102–112, 126, 127. Numbers 87, 90 and 91 are 23, 26 and
 27 with bit 15 set, which a comparison of 8 or more sets (§9.3).
 
@@ -2520,11 +2554,118 @@ integer columns into registers only where they meet an input, an integer
 or a sum (`ic_apid::program`), and rely on the typed reads: every data
 node is a released, stable 26.10 or later, none older (the author,
 2026-10-20; chapter 01), and the 26.10 branch has the commit (seen in
-its tree at d3ba310b593, 2026-10-20). For later: the code reads
+its tree at d3ba310b593, 2026-10-20). The code reads
 `ZERO_MEMORY`'s offset from R1 and its size from R2, the other way round
-from the account.
+from the account, and so it is written (phase 11.11).
+
+The jumps on a small integer and the memory instructions, as read in
+the code and then seen on a 26.10 cluster (2026-12-03, phases 11.10 to
+11.12):
+
+- **76–81.** R1 on the left, the integer in bits 9–14, compared by
+  R1's type: a signed −2 is less than 0, and an unsigned value of 2^64
+  − 1 greater than 63. A NULL R1 is 878. A copy of a register is
+  `ADD_IMM` of 0, which keeps NULL and unsigned.
+- **The memory** is 65 600 bytes for each row, not zeroed; an
+  instruction names bytes 0 to 65 535 (877 beyond). The loads and
+  stores with the place in a register, `LOAD_SIZE` aside, test it for
+  being too great and not for being below 0 (read in the code and not
+  tried).
+- **Loads** of 1, 2 and 4 bytes make the register unsigned, of 8
+  signed. **Stores** of 1, 2 and 4 bytes are of an unsigned register
+  and of 8 of a signed one, anything else being 878; `STORE_REGISTER`
+  takes either. `SET_16`, `SET_32`, `SET_64` and `READ_INPUT` make a
+  signed register.
+- **48 and 47** put a word of the data node's at R1 and the column's
+  bytes after it, as they are kept: length bytes first, one or two.
+  R1 is a multiple of 4, 0 to 32 968 (877). R3 is the bytes read, and
+  NULL for a NULL column; 47 gives NULL also where R2 is past the
+  column's end, and 875 for R4 of 0 or less and for an integer column.
+  **47 reads a column with length bytes from its first byte whatever
+  R2 says**: `varsize_reader` moves a copy of its pointer by the start
+  and copies from the pointer it was given. R3 is right all the same.
+  A column of a fixed size is read as asked.
+- **59** copies the field's bytes, 1 to 32 632 (844 beyond), from the
+  words after it, the last filled out, and sets R2 to their number.
+- **57** takes R2 bytes from 4 after R1, a multiple of 4, as the
+  column's value with its length bytes; 0 bytes make it NULL; more
+  than the column's size is 842. The word at R1 is written over.
+- **58** takes R2 bytes from 8 after R1: length bytes as the column's
+  and what is appended. A column without length bytes is 841, 0 bytes
+  843, a NULL column 829. **It tests R2 against the column's size and
+  not the length the column then has**: an append to a `VARBINARY(300)`
+  holding 300 bytes was taken, and the next read of the row stopped
+  the data node (`DbtupRoutines.cpp:863`, `require(srcBytes <=
+  max_var_size)`), then the other, and the first again when it was
+  started and copied the row to the second. The table had to be
+  dropped with one data node up.
+- **122** takes R2 bytes from 8 after R1, with no length bytes, and
+  writes them from the column's byte R3 on, its length bytes counted;
+  the reference API's account has length bytes before them, and the
+  data node wrote those into the column as bytes. R2 and R3 together
+  beyond the column's size is 842. **Into a NULL column it stopped
+  both data nodes at the commit** (`ndbd_malloc_impl.cpp:4089`,
+  `require(magic == check_magic)`), where the account says the column
+  is made.
+- **60 and 124** read and write two bytes at R1 as a length; 124
+  refuses 0 and less with 875.
+
+The bitwise instructions, as read in the code and then seen on a
+26.10 cluster (2026-11-24, phase 11.7): their result is in R3, bits
+12–14, where `ADD` and `SUBTRACT` have theirs in R4; with the field in
+place of R2 the number is 64 more, and the field is unsigned. A NULL
+in R1 or R2 gives NULL. A shift's count is 0 to 63, and another, from
+a register or the field, is error 891. They go by the registers'
+types: `SHIFT_RIGHT` of a signed value keeps its sign (−12 by 2 is −3)
+and of an unsigned one fills with zeros (a BIGINT UNSIGNED column of
+0xF000000000000000 by 60 is 15). A result is unsigned where either
+value is, the count included: −12 shifted right by an unsigned
+column's 1 is 0x7FFFFFFFFFFFFFFA. Read in the code and not tried: a
+double in a register is refused (878).
+
+Multiply, divide and remainder, as read in the code and then seen on
+a 26.10 cluster (2026-12-01, phase 11.8): laid out as the bitwise
+ones, the result in R3 and 64 more with the field, which is taken as a
+signed number of 0 to 65 535. A NULL in R1 or R2 gives NULL. A divisor
+of 0 is error 887, from a register or the field. Signed values divide
+as C's do, towards 0, and what is over has the sign of R1: −45 by 7 is
+−6, with −3 over. A result beyond 64 bits is error 854: a product, the
+least signed value divided by −1, and, seen the same day, a sum or a
+difference (the least signed value less 1). With an unsigned value in
+either register the result is unsigned where it is not below 0 and
+signed where it is: a BIGINT UNSIGNED column of 2^64 − 1 by 2 is
+2^63 − 1 and doubled is 854, and such a 3 times −45 is −135. Read in
+the code and not tried: with a double in either register the result
+is a double.
 
 ### 9.3 Column tests (23, 26, 27)
+
+LIKE and NOT LIKE (comparisons 6 and 7), as read in the code and then
+seen on a 26.10 cluster (2026-12-03, phase 11.9): the value is the
+pattern, bare, and the column is matched by its type's own matcher
+with the column's collation, `%` for any characters, `_` for one and
+`\` before either. A `CHAR`'s trailing spaces are dropped before it is
+matched. A type with no matcher, an integer, is error 40. A value of
+length 0 is a NULL, so a pattern of no bytes cannot be sent. With a
+NULL column the NULL rule decides, as for a comparison. Every pattern
+tried found the rows MySQL finds with it, on `VARCHAR` with
+`utf8mb4_general_ci`, `CHAR` with `latin1_swedish_ci`, `VARBINARY` and
+a `VARCHAR(300)` with `latin1_bin`, and on `utf8mb4_0900_ai_ci`,
+`BINARY` (whose zero bytes are part of the value: `ab` does not match
+a `BINARY(4)` of `ab`), `VARBINARY(300)` and a latin1 column with a
+latin1 pattern. A pattern that ends in `\` matches a value that ends
+in one.
+
+The tests of bits (comparisons 8 to 11), as read in the code and then
+seen on a 26.10 cluster (2026-12-03, phase 11.14): a comparison of 8
+or more sets bit 15 of word 1, which the data node reads as the
+instruction's number and 64, 87, and takes for the same test. Only
+BIT has the function; another type is error 40. The column and the
+mask are ANDed a word at a time, the mask as long as the column, in
+whole words. With a NULL column the NULL rule decides. On BIT(5),
+BIT(33), BIT(40) and BIT(64) each of the four found the rows MySQL
+finds with `(c & m) = m`, `<> m`, `= 0` and `<> 0`, a mask of no bits
+among the masks.
 
 Two words, and for 23 the value after them:
 
@@ -2541,7 +2682,9 @@ Two words, and for 23 the value after them:
   builder writes it; the wire has shown the variable one.
 
 The comparisons: 0 equal, 1 not equal, 2 less, 3 less or equal, 4
-greater, 5 greater or equal, 6 LIKE, 7 NOT LIKE, 8–11 bit masks (later).
+greater, 5 greater or equal, 6 LIKE, 7 NOT LIKE, and four of a BIT
+column's bits against the value, a mask: 8 all of the mask's set, 9
+not all, 10 none, 11 some.
 **The value comes first**: 2 jumps when the value is less than the
 column, that is, when the column is greater. For 27 the other column, in
 bits 0–15, stands where the value does. Strings compare by the column's
@@ -2563,7 +2706,20 @@ Seen: comparisons 1, 2, 4 and 5 with rules 0 and 2 (§9.6).
 
 - **A jump's distance** is in words, counted from the jump's first word.
   The account gives it bits 16–31; the code reads bits 16–30 as the
-  distance and bit 31 as a jump backwards. Every jump seen goes forward.
+  distance and bit 31 as a jump backwards. Every jump MySQL's programs
+  made goes forward. Ours go backwards too since phase 11.6: seen on a
+  26.10 cluster (2026-11-24), a jump with bit 31 and a distance of 3
+  goes to the word 3 before the jump's own, in a key update's program
+  and in a scan's filter, and a loop made of it runs.
+- **A program that runs too long** is ended with 886, in a key
+  operation, which fails as with any error, alone where it ignores
+  errors, and in a scan, which ends with it. The error's own text says
+  more than 8000 instructions; what was seen is a count to about
+  16 000 in which some instructions weigh more than one. A loop of
+  four register instructions a turn, with nine around it and one of
+  them a column written, ran 3996 turns and not 3997; of tests of a
+  column against a value, all passing, 2600 ran and 2700 did not, about
+  six each.
 - **`ACCEPT`**: a scan returns the row; a key operation goes on to its
   final updates and reads (§9.5).
 - **`REFUSE`** ends with the code in the field. In a scan, 626 and 899
@@ -2572,22 +2728,51 @@ Seen: comparisons 1, 2, 4 and 5 with rules 0 and 2 (§9.6).
   reference's default, which advises 626 or a code from 6000 to 6999.
   That range is kept for the programs' own codes; the data nodes define
   none in it.
-- **Ours** (the author, 2026-10-19): the refusal's code says whether a
-  missed filter is to abort: 6000 where it is, 626 where it is not. A
-  scan's filter refuses with 626, so the row is skipped; 6000 would end
+- **Ours** (the author, 2026-10-19; the code 7500 since 2026-12-16,
+  6000 before): the refusal's code says whether a
+  missed filter is to abort: 7500 where it is, 626 where it is not. A
+  scan's filter refuses with 626, so the row is skipped; 7500 would end
   the scan. A key operation's abort option keeps its meaning and its
   defaults (§6.7: writes abort on error, reads ignore errors), and its
-  filter follows it: with abort on error it refuses with 6000, so that
+  filter follows it: with abort on error it refuses with 7500, so that
   the transaction's abort says that the condition failed, not that the
   row was missing; with errors ignored it refuses with 626, and the
   operation fails alone as a row not found. On a key operation the
   code does not decide the abort, the abort option does (§9.8,
-  questions 1–3). Our error table knows 6000 as an error the program
+  questions 1–3). Our error table knows 7500 as an error the program
   raised, permanent: "The row did not meet the operation's condition".
-  The rest of the range, 6001–6999, is left to applications' own
-  exits.
+  The code is not in the range the reference advises, and need not
+  be: the data node gives back whatever 16 bits the `REFUSE` holds,
+  seen live for 7500 on a read, an update, a write and a delete, by
+  primary key and through a unique index, under both abort options.
+  It is the first of a block of our own, 7500 to 7599 (§10), so the
+  whole range 6000–6999 is left to applications' own exits, as the
+  reference leaves it.
+- **The application's** (phase 11.5, 2026-11-23): a program may hold
+  several `REFUSE` words, each with a code of 6000–6999 the application
+  chose, one for each of its checks (chapter 04, "Conditions and
+  assignments"). A check is compiled as a condition is, its jump going
+  to a `REFUSE` of its own; these stand after the rest of the program,
+  in the order of the checks, so that every jump goes forward. Their
+  codes are fixed when the program is compiled and are not among those
+  rewritten as it goes out, so a key operation fails with the check's
+  code under either abort option. A scan would end on such a code, as
+  on any but 626 and 899, so a program with checks is refused there.
+  Seen on a 26.10 cluster: a key update, read and delete fail with 6001
+  or 6002 as the program says, alone where they ignore errors and with
+  their transaction where they abort on error.
 - **`ACCEPT_LAST`**: as `ACCEPT`, and the fragment's scan ends after
-  the row.
+  the row: the data node reports the fragment complete with the batch
+  the row is in, as it does one read to its end, and the scan's other
+  fragments go on. A key operation takes it as `ACCEPT`. Seen on a
+  26.10 cluster (2026-12-03, phase 11.15): a committed read and a scan
+  holding shared or exclusive locks, of a table and of an ordered
+  index, each fragment returning its first such row and none after;
+  and a continuous scan (§7) aborting the data node at the row, on the
+  `ndbrequire(!scanCompleted)` of `sendScanFragConf` in
+  `DblqhMain.cpp`, which the close of a fragment for its last row
+  reaches while the continuous scan is running. A program with the
+  word is therefore kept from a continuous scan.
 
 ### 9.5 Where a program travels
 
@@ -2616,6 +2801,27 @@ Seen: comparisons 1, 2, 4 and 5 with rules 0 and 2 (§9.6).
   whose sizes do not add up or one not of 8 bytes (937), more than 16
   (938), a header naming no input (939), and `READ_INPUT` of 16 or more
   (846). As read in the code; not yet seen on the wire.
+- **Outputs** (2026-12-03, phase 11.16): a program gives values back
+  through 16 outputs, each 8 bytes. `WRITE_OUTPUT` (123) puts R1 in
+  the output the field names; R1 NULL fails the program (878), and an
+  output of 16 or more is 846. The operation reads an output as a
+  column: a column header naming 0xFFB0 plus its number, among the
+  reads the data node makes once the program has run. Those are the
+  first part for a read and a scan, whose reads are made after the
+  program, and the fourth part for an update and a delete, whose first
+  part is read before it. The value comes back as a column of 8
+  bytes: the header, then the low word and the high. Ours puts the
+  reads of a program's outputs in front of the operation's own reads,
+  the lowest output first, so they are the first words of each row.
+  An output is not cleared between operations: the data node keeps a
+  bit for each one the program wrote on this row, and refuses the read
+  of one it did not (946), as `handleWriteInterpreterOutput` in
+  `DbtupExecQuery.cpp` and the pseudo column's read in
+  `DbtupRoutines.cpp` have it. Seen on a 26.10 cluster: a key read,
+  update and delete and a scan of a table and of an ordered index,
+  each row with its own values; 946 for an output not written on the
+  way taken, which fails a key operation and ends a scan; 878 for a
+  NULL.
 
 ### 9.6 Seen on the wire (`scans2.pcap`, read again 2026-10-19)
 
@@ -2721,6 +2927,54 @@ start, abort on error, interpreted):
 Not seen yet: a refused key operation, final updates, `CALL` and
 subroutines, `SET_16`, `SET_32`, `SUBTRACT`, the immediates.
 
+- **A write** (2026-12-04, phase 11.17): the reference lets a
+  program go on a write, the operation that updates a row or inserts
+  it, and on no plain insert (its error 4539). The column section is
+  an update's, but with the key columns among the final updates, since
+  an insert is made of them: the reference's old interface copies the
+  key there itself (`transferKeyInfoToAttrInfo` in
+  `NdbOperationSearch.cpp`) and its record interface sends every
+  column of the row. Where the row is there the data node runs the
+  operation as an interpreted update; a key column among the values
+  is compared with the row's and must be equal. Where it is not there
+  are two ways, as `handleInsertReq` in `DbtupExecQuery.cpp` has
+  them:
+  - without flag bit 27 of the request (§6.4), the program is not
+    run. The new row takes its columns' defaults and then the final
+    updates alone; nothing is read before or after, so no output and
+    no final read comes back, and the confirmation says a row of no
+    words;
+  - with bit 27, RonDB 24.10 and later, the whole operation runs on
+    the new row once it has its defaults: the reads before, the
+    program, the final updates, the final reads. A column with no
+    default is NULL to the program. A program that refuses leaves no
+    row.
+
+  `LOAD_OP_TYPE` (61) tells the program which it is: R1 = the low
+  three bits of the operation's type as the row's block has it, 2 for
+  an insert and 1 for an update, a write being one or the other by
+  then. The reference refuses bit 27 on anything but a write (its
+  error 4573), and so does ours. Seen on a 26.10 cluster: a write on
+  a row that is there and on one that is not, each with and without
+  bit 27; 2 and 1 loaded; a default read by the program on a new row
+  and a NULL where there is none; outputs and final reads from an
+  insert with bit 27 and none without; a refusal on an insert, which
+  made no row.
+
+  The instructions that work in memory, on a new row with bit 27
+  (2026-12-16; `DbtupExecQuery.cpp`, the integration test
+  `wr_memory_instructions_work_on_the_row_a_write_inserts`): a column
+  read whole or in part finds the default, and a NULL where there is
+  none; a column written whole from memory is in the row that is
+  made, over a default too, an integer too, and NULL for a size of 0,
+  and more than it holds fails with 842 and makes no row. The data
+  node takes a write of a whole column and of a part on an update and
+  on an insert, and an append on an update alone: on a new row it
+  fails with 888 and no row is made, seen for a column with a default
+  and for one that is NULL. A part written into a column of a new row
+  was not tried: the column is NULL there unless it has a default,
+  and such a write to a NULL column stops the data nodes (§9.2).
+
 ### 9.7 Our builders
 
 The `IC_WHERE_CONDITION` and `IC_CONDITIONAL_ASSIGNMENT` builders of
@@ -2734,7 +2988,8 @@ our answers with MySQL's. An assignment reads the column into a
 register, sets or adds, and writes it back. More than eight live
 values is
 `IC_ERROR_CONDITION_TOO_COMPLEX` in 0.3, spilling to memory comes
-later, and LIKE (comparison 6) too. Regular expressions have
+later; LIKE (comparisons 6 and 7) came in phase 11.9. Regular
+expressions have
 no instruction and are evaluated in the API after the row comes, a
 documented limitation.
 
@@ -2750,7 +3005,8 @@ of programs with labels for the jumps, tested against the programs of
    626, so a failed condition reads as "no such row". Shall ours use
    626 too, or a code of 6000–6999 so that an application can tell a
    failed condition from a missing row? Answered 2026-10-19: a code in
-   the 6000 range for key operations; we took 6000 (§9.4).
+   the 6000 range for key operations; we took 6000 (§9.4), and moved
+   to 7500 on 2026-12-16, where these answers say 6000 too.
 2. **What a failed condition does to the transaction (2026-10-19).** A
    key operation that fails takes the transaction with it when its
    abort option is "abort on error", which our writes default to
@@ -2793,6 +3049,29 @@ permanent error, unknown result). Our table keeps code, MySQL code and
 classification (interface data) and carries our own message text.
 `IC_ERROR_SEVERITY_LEVEL` maps from status and `IC_ERROR_CATEGORY` from
 classification.
+
+**Whose a code is** (2026-12-16). The reference keeps a hundred or a
+thousand codes for each block, as the head of its error table has
+them (`ndberror.cpp`): below 1000 and 1200 to 1799 the data node's
+blocks, 4000 to 4899 its client, 5000 the management server, 6000 to
+6999 "user error codes" for a program's own exits with no code of its
+own defined there, 20000 the pushed joins and 21000 the foreign keys.
+Read from the 26.10.1 tree, what else is taken: a data node's reasons
+to stop, 2300 to 2817, 6000 to 6800 and the two 7200 and 7400
+(`ndbd_exit_codes.h`), which are in its log and never an operation's
+error; the management client's own, 1001 to 5001; a MySQL server's,
+1000 to 1888, 3000 to 4169 and 6000 to 6141 to its clients, 10000 to
+about 15700 in its log, and 2000 to 2999 its client library's.
+Nothing but those two reasons to stop is in 7000 to 7999, and nothing
+at all in 8000 to 9999.
+
+Ours are the 7000s. 7000 to 7499 are the errors the library raises
+itself (`ic_port::err`, 7000 to 7166 so far), never 7200 or 7400.
+7500 to 7599 is kept for the codes the library puts in a program for
+the data node to refuse a row with, which come back as NDB errors do
+and are in our NDB error table: 7500, a row that missed its
+condition, is the one there is (§9.4). 6000 to 6999 is the
+application's, all of it.
 
 **Never report more than is known.** The reference's client answers 4009, "cluster
 failure", in states that are not one, such as a single broken link to a
@@ -3326,7 +3605,7 @@ code points into.
 - COMMIT_MARKER_FREE_ORD (469) is the two words of the transaction id, sent to the block that sent the KEY_OP_CONF, even when the confirmation is otherwise rejected.
 - Operation types: read 0, update 1, insert 2, delete 3, write 4, exclusive read 5.
 - Abort options: abort on error 0, ignore error 2.
-- Request flag bits: dirty 0, no disk 1, commit 4, operation 5-7, simple 8, execute 10, start 11, abort option 12-13, read committed base 20, no wait 21, batch safe 22, batch unsafe 23.
+- Request flag bits: dirty 0, no disk 1, commit 4, operation 5-7, simple 8, execute 10, start 11, abort option 12-13, read committed base 20, no wait 21, batch safe 22, batch unsafe 23, program on insert 27.
 - In the long form the third word, the column data length, is zero.
 - The coordinator puts at most three operations in one KEY_OP_CONF: six words.
 - KEY_OP_REF is five words: our operation pointer, the transaction id, the error code, more about the error.

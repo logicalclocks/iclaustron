@@ -80,6 +80,7 @@ use crate::index_scan::ScanRange;
 use crate::program;
 use crate::program::Program;
 use crate::program::IC_PROGRAM_INPUTS;
+use crate::program::IC_PROGRAM_OUTPUTS;
 use crate::record::Record;
 use crate::row_codec;
 use crate::scan;
@@ -158,7 +159,7 @@ impl ScanShape {
     &self,
     program: &Arc<Program>,
   ) -> Result<Arc<ScanShape>, IcError> {
-    program::check_program(program, &self.table, false)?;
+    program::check_program(program, &self.table, false, true)?;
     let index = match &self.index {
       Some(index) => {
         let read_part = row_codec::read_attr_info(&self.rec);
@@ -420,6 +421,10 @@ pub struct ScanReader {
   range_no: u32,
   /// The inputs of the shape's program, for the next run.
   inputs: [i64; IC_PROGRAM_INPUTS as usize],
+  /// The outputs the shape's program writes, a bit each, which each row
+  /// begins with, and those of the row last read.
+  outputs_mask: u32,
+  outputs: scan::Outputs,
   /// The run is merged in the index's order, from the high end when
   /// `descending`.
   ordered: bool,
@@ -454,6 +459,7 @@ struct MergeHead {
   row: Vec<u8>,
   key: Vec<u8>,
   range: u32,
+  outputs: scan::Outputs,
 }
 
 impl MergeHead {
@@ -467,6 +473,7 @@ impl MergeHead {
       row: Vec::new(),
       key: Vec::new(),
       range: 0,
+      outputs: [0; IC_PROGRAM_OUTPUTS as usize],
     }
   }
 
@@ -510,6 +517,11 @@ impl ScanReader {
       single_no: 0,
       range_no: 0,
       inputs: [0; IC_PROGRAM_INPUTS as usize],
+      outputs_mask: match &shape.program {
+        Some(program) => program.outputs(),
+        None => 0,
+      },
+      outputs: [0; IC_PROGRAM_OUTPUTS as usize],
       ordered: false,
       descending: false,
       receivers: 0,
@@ -538,6 +550,19 @@ impl ScanReader {
   /// The number of the range the row last read is in.
   pub fn range_no(&self) -> u32 {
     self.range_no
+  }
+
+  /// Output `output`, 0 to 15, as the shape's program gave it for the
+  /// row last read; none for an output the program does not write, and
+  /// before a row of the run is read.
+  pub fn output(&self, output: u32) -> Option<i64> {
+    if output >= IC_PROGRAM_OUTPUTS
+      || (self.outputs_mask >> output) & 1 == 0
+      || self.rows_read == 0
+    {
+      return None;
+    }
+    Some(self.outputs[output as usize])
   }
 
   /// Set input `input`, 0 to 15, of the shape's program to `value`, for
@@ -645,18 +670,24 @@ impl ScanReader {
           }
           let end = batch.row_ends[at] as usize;
           self.next_row += 1;
-          let (range_no, words) = scan::split_range_no(
+          // The outputs are the reader's only once the whole row is
+          // read.
+          let mut outputs = self.outputs;
+          let (range_no, words) = scan::split_front(
             &batch.rows[start..end],
+            self.outputs_mask,
+            &mut outputs,
             self.reads_range_no,
             self.single_no,
           )?;
-          self.range_no = range_no;
           match row.as_deref_mut() {
             Some(into) => row_codec::unpack_row(&self.shape.rec, words, into)?,
             None => {
               row_codec::unpack_row(&self.shape.rec, words, &mut self.row)?
             }
           };
+          self.range_no = range_no;
+          self.outputs = outputs;
           self.rows_read += 1;
           return Ok(true);
         }
@@ -860,6 +891,7 @@ impl ScanReader {
         order,
         self.reads_range_no,
         self.single_no,
+        self.outputs_mask,
         head,
       )?;
       let before = match first {
@@ -886,6 +918,7 @@ impl ScanReader {
     }
     head.next_row += 1;
     self.range_no = head.range;
+    self.outputs = head.outputs;
     self.rows_read += 1;
   }
 
@@ -1097,6 +1130,7 @@ fn fill_head(
   order: &IndexOrder,
   reads_range_no: bool,
   single_no: u32,
+  mask: u32,
   head: &mut MergeHead,
 ) -> Result<(), IcError> {
   let at = head.next_row;
@@ -1116,8 +1150,13 @@ fn fill_head(
     start = batch.row_ends[at - 1] as usize;
   }
   let end = batch.row_ends[at] as usize;
-  let (range_no, words) =
-    scan::split_range_no(&batch.rows[start..end], reads_range_no, single_no)?;
+  let (range_no, words) = scan::split_front(
+    &batch.rows[start..end],
+    mask,
+    &mut head.outputs,
+    reads_range_no,
+    single_no,
+  )?;
   row_codec::unpack_row(rec, words, &mut head.row)?;
   order.key_into(rec, &head.row, &mut head.key)?;
   head.range = range_no;

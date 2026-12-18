@@ -107,6 +107,7 @@ const IC_KEY_OP_COMMITTED_BASE_SHIFT: u32 = 20;
 const IC_KEY_OP_NO_WAIT_SHIFT: u32 = 21;
 const IC_KEY_OP_BATCH_SAFE_SHIFT: u32 = 22;
 const IC_KEY_OP_BATCH_UNSAFE_SHIFT: u32 = 23;
+const IC_KEY_OP_PROGRAM_ON_INSERT_SHIFT: u32 = 27;
 
 /// What a key request asks for, before it is made into the request
 /// information word.
@@ -151,6 +152,10 @@ pub struct KeyOpFlags {
   /// sizes of its parts (`interp::column_parts_into`). Verify: chapter
   /// 05 §9.5.
   pub interpreted: bool,
+  /// RonDB: an interpreted write runs its program on a row it inserts
+  /// too, where otherwise only the values are written. Verify: chapter
+  /// 05 §9.5.
+  pub program_on_insert: bool,
 }
 
 impl KeyOpFlags {
@@ -173,6 +178,8 @@ impl KeyOpFlags {
     info |= (self.dist_key as u32) << IC_KEY_OP_DIST_KEY_SHIFT;
     info |= (self.scan_takeover as u32) << IC_KEY_OP_SCAN_TAKEOVER_SHIFT;
     info |= (self.interpreted as u32) << IC_KEY_OP_INTERPRETED_SHIFT;
+    info |=
+      (self.program_on_insert as u32) << IC_KEY_OP_PROGRAM_ON_INSERT_SHIFT;
     info
   }
 }
@@ -907,6 +914,17 @@ mod tests {
       ..KeyOpFlags::default()
     };
     assert_eq!(flags.flags_word(), 0x8E32 & !(1 << 9));
+  }
+
+  #[test]
+  fn a_write_whose_program_runs_on_an_insert_sets_bit_27() {
+    let flags = KeyOpFlags {
+      operation: IC_OP_WRITE,
+      interpreted: true,
+      program_on_insert: true,
+      ..KeyOpFlags::default()
+    };
+    assert_eq!(flags.flags_word(), (4 << 5) | (1 << 15) | (1 << 27));
   }
 
   #[test]

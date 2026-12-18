@@ -10,6 +10,16 @@
 //! are NDB error codes reported by the data nodes. The numbers are part
 //! of the interface and never change; new codes are appended.
 //!
+//! The 7000s are iClaustron's, and no error of a data node, of the
+//! management server or of a MySQL server is among them. Within them
+//! [`IC_FIRST_REFUSAL`]..=[`IC_LAST_REFUSAL`], 7500 to 7599, is kept
+//! for the codes the library puts in a program and a data node gives
+//! back, the first of them the refusal of a row that missed its
+//! condition (`ic_signals::interp::IC_REFUSE_CONDITION`): those come
+//! as NDB errors and are known to the NDB error table, not here. The
+//! codes of this module stay below that block, and are never 7200 or
+//! 7400, which a data node gives as its reason to stop.
+//!
 //! To add an error: bump [`IC_LAST_ERROR`], add the constant, add its
 //! text in [`message`].
 
@@ -19,6 +29,13 @@ use std::fmt;
 pub const IC_FIRST_ERROR: i32 = 7000;
 /// Last iClaustron error code.
 pub const IC_LAST_ERROR: i32 = 7166;
+/// The first of the codes kept for what the library has a data node
+/// refuse a row with: 7500, a row that missed its program's condition.
+pub const IC_FIRST_REFUSAL: i32 = 7500;
+/// The last of the codes kept for the library's refusals.
+pub const IC_LAST_REFUSAL: i32 = 7599;
+// The library's own errors stay below the block kept for its refusals.
+const _: () = assert!(IC_LAST_ERROR < IC_FIRST_REFUSAL);
 
 /// Line was too long.
 pub const IC_ERROR_LINE_TOO_LONG: i32 = 7000;

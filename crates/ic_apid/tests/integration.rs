@@ -98,12 +98,17 @@ use ic_apid::executor::OpShape;
 use ic_apid::executor::Request;
 use ic_apid::executor::Submitter;
 use ic_apid::index_scan::ScanRange;
+use ic_apid::instructions::InstructionBuilder;
+use ic_apid::instructions::MemoryWidth;
 use ic_apid::key_op;
+use ic_apid::program::BitTest;
 use ic_apid::program::Cmp;
 use ic_apid::program::Cond;
 use ic_apid::program::Program;
 use ic_apid::program::ProgramBuilder;
 use ic_apid::program::Value;
+use ic_apid::program::IC_OP_TYPE_INSERT;
+use ic_apid::program::IC_OP_TYPE_UPDATE;
 use ic_apid::query::AbortOption;
 use ic_apid::query::QueryId;
 use ic_apid::query::QueryState;
@@ -12015,7 +12020,7 @@ fn assign_a_missed_condition_aborts_only_where_asked() {
   }
 
   // With the writes' default, abort on error: the transaction rolls
-  // back, the plain update with it, and says 6000.
+  // back, the plain update with it, and says 7500.
   for (option, aborts, tried) in [
     (AbortOption::Default, true, 1i64),
     (AbortOption::IgnoreError, false, 2i64),
@@ -12060,11 +12065,11 @@ fn assign_a_missed_condition_aborts_only_where_asked() {
       let codes = [query_error, trans_error];
       let mut said: bool = false;
       for code in codes.into_iter().flatten() {
-        if code.code == 6000 {
+        if code.code == 7500 {
           said = true;
         }
       }
-      assert!(said, "6000 said: {:?} {:?}", query_error, trans_error);
+      assert!(said, "7500 said: {:?} {:?}", query_error, trans_error);
       assert_eq!(w, 0, "the plain update rolled back with it");
     } else {
       assert_eq!(state, CommitState::Committed, "{:?}", trans_error);
@@ -12104,11 +12109,3287 @@ fn assign_a_missed_condition_aborts_only_where_asked() {
   assert_eq!(state, CommitState::RolledBack, "{:?}", trans_error);
   let mut said: bool = false;
   for code in [query_error, trans_error].into_iter().flatten() {
-    if code.code == 6000 {
+    if code.code == 7500 {
       said = true;
     }
   }
-  assert!(said, "6000 said: {:?} {:?}", query_error, trans_error);
+  assert!(said, "7500 said: {:?} {:?}", query_error, trans_error);
+}
+
+// ---- Checks: refusal codes of the application's own (phase 11.5) ----
+
+/// The code the first check refuses with: the version is another.
+const IC_IT_REF_VERSION: i32 = 6001;
+/// The code the second refuses with: the balance is too low, or NULL.
+const IC_IT_REF_BALANCE: i32 = 6002;
+
+/// Make and fill the `ref_api` table: row 1 passes both checks of
+/// [`ref_program`] with version 5 and 50 to take, row 2 misses the
+/// second, row 3 both, and row 4 has a NULL balance.
+fn fill_ref() -> Option<()> {
+  mysql(&format!(
+    "CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.ref_api;
+     CREATE TABLE {db}.ref_api (
+       id INT NOT NULL PRIMARY KEY,
+       version INT NOT NULL, balance INT, note INT NOT NULL
+     ) ENGINE=NDB;
+     INSERT INTO {db}.ref_api VALUES
+       (1, 5, 100, 0), (2, 5, 10, 0), (3, 7, 10, 0), (4, 5, NULL, 0);",
+    db = IC_IT_DB
+  ))?;
+  Some(())
+}
+
+/// Unless version = input 0 refuse with 6001, unless balance >= input 1
+/// with 6002; with `takes`, balance = balance - input 1.
+fn ref_program(def: &Arc<TableDef>, takes: bool) -> Arc<Program> {
+  let version = def.field_id("version").expect("version");
+  let balance = def.field_id("balance").expect("balance");
+  let mut b = ProgramBuilder::new(def);
+  let has = b.column(version);
+  let read = b.input(0);
+  let same = b.compare(Cmp::Eq, has, read);
+  let held = b.column(balance);
+  let amount = b.input(1);
+  let enough = b.compare(Cmp::Ge, held, amount);
+  b.refuse_unless(same, IC_IT_REF_VERSION as u32);
+  b.refuse_unless(enough, IC_IT_REF_BALANCE as u32);
+  if takes {
+    let left = b.subtract(held, amount);
+    b.assign(balance, left);
+  }
+  b.finish(None).expect("the program")
+}
+
+/// The rows of `ref_api` that miss a check, and the code each is
+/// refused with: the first check missed decides.
+const IC_IT_REF_MISSES: [(i64, i32); 3] = [
+  (2, IC_IT_REF_BALANCE),
+  (3, IC_IT_REF_VERSION),
+  (4, IC_IT_REF_BALANCE),
+];
+
+#[test]
+fn refuse_an_update_says_which_check_its_row_missed() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_ref().is_none() {
+    return;
+  }
+  let db = IC_IT_DB;
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "ref_api");
+  let id_column = t.def.field_id("id").expect("id");
+  let note = t.def.field_id("note").expect("note");
+  let key_rec = Record::default_for(&t.def, Some(&[id_column])).expect("key");
+  let note_rec = Record::default_for(&t.def, Some(&[note])).expect("note");
+  let program = ref_program(&t.def, true);
+  assert!(program.own_codes());
+  let plain = conn
+    .create_query(&t.def, &key_rec, &note_rec)
+    .expect("a query");
+  let guarded = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+  {
+    let query = conn.query_mut(plain).expect("the query");
+    text_row::put_value(&key_rec, 0, "1", query.key_row_mut()).expect("id");
+    let query = conn.query_mut(guarded).expect("the query");
+    query.set_program(Some(&program)).expect("the program");
+    query.set_input(0, 5).expect("the version");
+    query.set_input(1, 50).expect("the amount");
+  }
+
+  // A plain update of row 1's note and the guarded update of a row
+  // that misses a check, in one transaction. Where the guarded one
+  // aborts on error, the writes' default, the transaction rolls back
+  // and says the check's code; where it ignores errors it fails alone
+  // with the same code, and the plain update commits.
+  let mut tried: i64 = 0;
+  for (id, code) in IC_IT_REF_MISSES {
+    for (option, aborts) in [
+      (AbortOption::Default, true),
+      (AbortOption::IgnoreError, false),
+    ] {
+      tried += 1;
+      let query = conn.query_mut(plain).expect("the query");
+      text_row::put_value(
+        &note_rec,
+        0,
+        &tried.to_string(),
+        query.attr_row_mut(),
+      )
+      .expect("note");
+      let query = conn.query_mut(guarded).expect("the query");
+      text_row::put_value(&key_rec, 0, &id.to_string(), query.key_row_mut())
+        .expect("id");
+      let before =
+        count_of(&format!("SELECT note FROM {}.ref_api WHERE id = 1", db));
+      let tid = conn
+        .start_transaction(TransactionHint::Any, Some(&t.def))
+        .expect("a transaction");
+      let write = WriteKeyArgs {
+        kind: WriteKind::Update,
+        ..WriteKeyArgs::default()
+      };
+      conn
+        .write_key(plain, tid, &write)
+        .expect("the plain update");
+      let write = WriteKeyArgs {
+        kind: WriteKind::Update,
+        abort_option: option,
+        ..WriteKeyArgs::default()
+      };
+      conn
+        .write_key(guarded, tid, &write)
+        .expect("the guarded update");
+      conn.commit_transaction(tid).expect("commit");
+      let state = finish(&mut conn, tid);
+      let query_error = conn.query(guarded).expect("the query").error();
+      let trans_error = conn.transaction(tid).expect("the transaction").error();
+      conn.close_transaction(tid).expect("close");
+      let now =
+        count_of(&format!("SELECT note FROM {}.ref_api WHERE id = 1", db));
+      let what = format!(
+        "row {}, aborts {}: {:?} {:?}",
+        id, aborts, query_error, trans_error
+      );
+      if aborts {
+        assert_eq!(state, CommitState::RolledBack, "{}", what);
+        let mut said: bool = false;
+        for e in [query_error, trans_error].into_iter().flatten() {
+          assert_ne!(e.code, 7500, "{}", what);
+          assert_ne!(
+            e.code,
+            key_op::IC_NDB_ERROR_NO_SUCH_ROW as i32,
+            "{}",
+            what
+          );
+          if e.code == code {
+            said = true;
+            assert!(e.is_ndb_error(), "{}", what);
+            assert!(!e.is_temporary(), "{}", what);
+          }
+        }
+        assert!(said, "{} said: {}", code, what);
+        assert_eq!(now, before, "the plain update rolled back: {}", what);
+      } else {
+        assert_eq!(state, CommitState::Committed, "{}", what);
+        assert_eq!(query_error.map(|e| e.code), Some(code), "{}", what);
+        assert_eq!(now, tried, "the plain update committed: {}", what);
+      }
+    }
+  }
+  let untouched = count_of(&format!(
+    "SELECT COUNT(*) FROM {db}.ref_api WHERE (id = 2 AND balance = 10) \
+     OR (id = 3 AND balance = 10) OR (id = 4 AND balance IS NULL)",
+    db = db
+  ));
+  assert_eq!(untouched, 3, "the refused rows are as they were");
+
+  // A row that is not there is still 626, not a check's code.
+  let query = conn.query_mut(guarded).expect("the query");
+  text_row::put_value(&key_rec, 0, "99", query.key_row_mut()).expect("id");
+  let tid = conn
+    .start_transaction(TransactionHint::Any, Some(&t.def))
+    .expect("a transaction");
+  let write = WriteKeyArgs {
+    kind: WriteKind::Update,
+    abort_option: AbortOption::IgnoreError,
+    ..WriteKeyArgs::default()
+  };
+  conn
+    .write_key(guarded, tid, &write)
+    .expect("the guarded update");
+  conn.commit_transaction(tid).expect("commit");
+  let _ = finish(&mut conn, tid);
+  let query_error = conn.query(guarded).expect("the query").error();
+  conn.close_transaction(tid).expect("close");
+  assert_eq!(
+    query_error.map(|e| e.code),
+    Some(key_op::IC_NDB_ERROR_NO_SUCH_ROW as i32)
+  );
+
+  // Row 1 passes both, twice: 100, 50, 0; the third time the balance is
+  // too low.
+  let query = conn.query_mut(guarded).expect("the query");
+  text_row::put_value(&key_rec, 0, "1", query.key_row_mut()).expect("id");
+  for (want, left) in [(None, 50i64), (None, 0), (Some(IC_IT_REF_BALANCE), 0)] {
+    let tid = conn
+      .start_transaction(TransactionHint::Any, Some(&t.def))
+      .expect("a transaction");
+    let write = WriteKeyArgs {
+      kind: WriteKind::Update,
+      ..WriteKeyArgs::default()
+    };
+    conn
+      .write_key(guarded, tid, &write)
+      .expect("the guarded update");
+    conn.commit_transaction(tid).expect("commit");
+    let state = finish(&mut conn, tid);
+    let query_error = conn.query(guarded).expect("the query").error();
+    let trans_error = conn.transaction(tid).expect("the transaction").error();
+    conn.close_transaction(tid).expect("close");
+    let mut said: Option<i32> = None;
+    for e in [query_error, trans_error].into_iter().flatten() {
+      if e.code == IC_IT_REF_BALANCE {
+        said = Some(e.code);
+      }
+    }
+    match want {
+      None => {
+        assert_eq!(state, CommitState::Committed, "{:?}", trans_error);
+        assert!(query_error.is_none(), "{:?}", query_error);
+      }
+      Some(_) => assert_eq!(state, CommitState::RolledBack),
+    }
+    assert_eq!(said, want, "{:?} {:?}", query_error, trans_error);
+    let balance =
+      count_of(&format!("SELECT balance FROM {}.ref_api WHERE id = 1", db));
+    assert_eq!(balance, left);
+  }
+}
+
+#[test]
+fn refuse_a_check_and_the_condition_each_keep_their_code() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_ref().is_none() {
+    return;
+  }
+  let db = IC_IT_DB;
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "ref_api");
+  let id_column = t.def.field_id("id").expect("id");
+  let version = t.def.field_id("version").expect("version");
+  let balance = t.def.field_id("balance").expect("balance");
+  let key_rec = Record::default_for(&t.def, Some(&[id_column])).expect("key");
+
+  // Unless version = input 0 refuse with 6001; the condition is
+  // balance >= input 1; then balance = balance - input 1.
+  let mut b = ProgramBuilder::new(&t.def);
+  let has = b.column(version);
+  let read = b.input(0);
+  let same = b.compare(Cmp::Eq, has, read);
+  let held = b.column(balance);
+  let amount = b.input(1);
+  let enough = b.compare(Cmp::Ge, held, amount);
+  b.refuse_unless(same, IC_IT_REF_VERSION as u32);
+  let left = b.subtract(held, amount);
+  b.assign(balance, left);
+  let program = b.finish(Some(enough)).expect("the program");
+  assert!(program.own_codes());
+
+  let guarded = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+  {
+    let query = conn.query_mut(guarded).expect("the query");
+    query.set_program(Some(&program)).expect("the program");
+    query.set_input(0, 5).expect("the version");
+    query.set_input(1, 50).expect("the amount");
+  }
+
+  // Row 3 misses the check, and the condition too: the check's code
+  // whatever the abort option. Row 2 passes the check and misses the
+  // condition: 7500 where the update aborts on error, 626 where it
+  // ignores errors. Row 1 passes both and is updated.
+  let no_row = key_op::IC_NDB_ERROR_NO_SUCH_ROW as i32;
+  let cases: [(i64, AbortOption, Option<i32>); 6] = [
+    (3, AbortOption::Default, Some(IC_IT_REF_VERSION)),
+    (3, AbortOption::IgnoreError, Some(IC_IT_REF_VERSION)),
+    (2, AbortOption::Default, Some(7500)),
+    (2, AbortOption::IgnoreError, Some(no_row)),
+    (1, AbortOption::Default, None),
+    (1, AbortOption::IgnoreError, None),
+  ];
+  for (id, option, want) in cases {
+    let aborts = option == AbortOption::Default;
+    let query = conn.query_mut(guarded).expect("the query");
+    text_row::put_value(&key_rec, 0, &id.to_string(), query.key_row_mut())
+      .expect("id");
+    let tid = conn
+      .start_transaction(TransactionHint::Any, Some(&t.def))
+      .expect("a transaction");
+    let write = WriteKeyArgs {
+      kind: WriteKind::Update,
+      abort_option: option,
+      ..WriteKeyArgs::default()
+    };
+    conn
+      .write_key(guarded, tid, &write)
+      .expect("the guarded update");
+    conn.commit_transaction(tid).expect("commit");
+    let state = finish(&mut conn, tid);
+    let query_error = conn.query(guarded).expect("the query").error();
+    let trans_error = conn.transaction(tid).expect("the transaction").error();
+    conn.close_transaction(tid).expect("close");
+    let what = format!(
+      "row {}, aborts {}: {:?} {:?}",
+      id, aborts, query_error, trans_error
+    );
+    match want {
+      None => {
+        assert_eq!(state, CommitState::Committed, "{}", what);
+        assert!(query_error.is_none(), "{}", what);
+      }
+      Some(code) if aborts => {
+        assert_eq!(state, CommitState::RolledBack, "{}", what);
+        let mut said: bool = false;
+        for e in [query_error, trans_error].into_iter().flatten() {
+          said = said || e.code == code;
+          // No other refusal's code is said in its place.
+          for other in [IC_IT_REF_VERSION, 7500, no_row] {
+            assert!(other == code || e.code != other, "{}", what);
+          }
+        }
+        assert!(said, "{} said: {}", code, what);
+      }
+      Some(code) => {
+        assert_eq!(state, CommitState::Committed, "{}", what);
+        assert_eq!(query_error.map(|e| e.code), Some(code), "{}", what);
+      }
+    }
+  }
+  // Row 1 was taken from twice, the others not at all.
+  let rows = count_of(&format!(
+    "SELECT COUNT(*) FROM {db}.ref_api WHERE (id = 1 AND balance = 0) \
+     OR (id = 2 AND balance = 10) OR (id = 3 AND balance = 10)",
+    db = db
+  ));
+  assert_eq!(rows, 3, "only the row that passed both was updated");
+
+  // A check the other way round: if balance < 5 refuse with 6003,
+  // and note = 1. Row 1, left with 0, is refused, row 2 with 10 is
+  // not, and neither is row 4, whose NULL balance is not known to be
+  // below 5.
+  let note = t.def.field_id("note").expect("note");
+  let mut b = ProgramBuilder::new(&t.def);
+  let held = b.column(balance);
+  let five = b.integer(5);
+  let little = b.compare(Cmp::Lt, held, five);
+  b.refuse_if(little, 6003);
+  let one = b.integer(1);
+  b.assign(note, one);
+  let program = b.finish(None).expect("the program");
+  assert!(program.own_codes());
+  let query = conn.query_mut(guarded).expect("the query");
+  query.set_program(Some(&program)).expect("the program");
+  for option in [AbortOption::Default, AbortOption::IgnoreError] {
+    let (_, qe, te) = loop_update(&mut conn, &t, &key_rec, guarded, 1, option);
+    assert!(loop_said(6003, qe, te), "row 1: {:?} {:?}", qe, te);
+  }
+  for id in [2i64, 4] {
+    let (state, qe, te) =
+      loop_update(&mut conn, &t, &key_rec, guarded, id, AbortOption::Default);
+    assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+    assert!(qe.is_none(), "row {}: {:?}", id, qe);
+  }
+  // Unless balance >= 5 refuse with 6004, and note = 2: the same test
+  // turned round refuses row 4 too, a NULL being no balance of 5.
+  let mut b = ProgramBuilder::new(&t.def);
+  let held = b.column(balance);
+  let five = b.integer(5);
+  let enough = b.compare(Cmp::Ge, held, five);
+  b.refuse_unless(enough, 6004);
+  let two = b.integer(2);
+  b.assign(note, two);
+  let program = b.finish(None).expect("the program");
+  let query = conn.query_mut(guarded).expect("the query");
+  query.set_program(Some(&program)).expect("the program");
+  for id in [1i64, 4] {
+    let (state, qe, te) =
+      loop_update(&mut conn, &t, &key_rec, guarded, id, AbortOption::Default);
+    assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+    assert!(loop_said(6004, qe, te), "row {}: {:?} {:?}", id, qe, te);
+  }
+  let (state, qe, te) =
+    loop_update(&mut conn, &t, &key_rec, guarded, 2, AbortOption::Default);
+  assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+  let rows = count_of(&format!(
+    "SELECT COUNT(*) FROM {db}.ref_api WHERE (id = 1 AND note = 0) \
+     OR (id = 2 AND note = 2) OR (id = 3 AND note = 0) \
+     OR (id = 4 AND note = 1)",
+    db = db
+  ));
+  assert_eq!(rows, 4, "each row has the note of the last check it passed");
+}
+
+#[test]
+fn refuse_reads_and_deletes_take_checks_and_scans_do_not() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_ref().is_none() {
+    return;
+  }
+  let db = IC_IT_DB;
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "ref_api");
+  let program = ref_program(&t.def, false);
+  let qid = conn.create_query(&t.def, &t.rec, &t.rec).expect("a query");
+  {
+    let query = conn.query_mut(qid).expect("the query");
+    query.set_program(Some(&program)).expect("the program");
+    query.set_input(0, 5).expect("the version");
+    query.set_input(1, 50).expect("the amount");
+  }
+
+  // A read, which ignores errors unless asked: it fails alone with the
+  // check's code, and the transaction commits. Row 1 is read.
+  for (id, want) in [
+    (1i64, None),
+    (2, Some(IC_IT_REF_BALANCE)),
+    (3, Some(IC_IT_REF_VERSION)),
+    (4, Some(IC_IT_REF_BALANCE)),
+  ] {
+    let query = conn.query_mut(qid).expect("the query");
+    t.put(query.key_row_mut(), "id", &id.to_string());
+    let tid = conn
+      .start_transaction(TransactionHint::Any, Some(&t.def))
+      .expect("a transaction");
+    conn
+      .read_key(qid, tid, &ReadKeyArgs::default())
+      .expect("the read");
+    conn.commit_transaction(tid).expect("commit");
+    let state = finish(&mut conn, tid);
+    let query = conn.query(qid).expect("the query");
+    let query_error = query.error();
+    assert_eq!(state, CommitState::Committed, "row {}", id);
+    assert_eq!(query_error.map(|e| e.code), want, "row {}", id);
+    if want.is_none() {
+      assert_eq!(t.get(query.attr_row(), "balance"), "100");
+    }
+    conn.close_transaction(tid).expect("close");
+  }
+
+  // A read that aborts on error rolls its transaction back with the
+  // code.
+  let query = conn.query_mut(qid).expect("the query");
+  t.put(query.key_row_mut(), "id", "3");
+  let tid = conn
+    .start_transaction(TransactionHint::Any, Some(&t.def))
+    .expect("a transaction");
+  let read = ReadKeyArgs {
+    kind: ReadKind::Locked,
+    abort_option: AbortOption::AbortOnError,
+    ..ReadKeyArgs::default()
+  };
+  conn.read_key(qid, tid, &read).expect("the read");
+  conn.commit_transaction(tid).expect("commit");
+  let state = finish(&mut conn, tid);
+  let query_error = conn.query(qid).expect("the query").error();
+  let trans_error = conn.transaction(tid).expect("the transaction").error();
+  conn.close_transaction(tid).expect("close");
+  assert_eq!(state, CommitState::RolledBack, "{:?}", trans_error);
+  let mut said: bool = false;
+  for e in [query_error, trans_error].into_iter().flatten() {
+    if e.code == IC_IT_REF_VERSION {
+      said = true;
+    }
+  }
+  assert!(said, "6001 said: {:?} {:?}", query_error, trans_error);
+
+  // A delete of a row that misses a check leaves it; of one that
+  // passes, takes it.
+  for (id, want, left) in [(2i64, Some(IC_IT_REF_BALANCE), 1i64), (1, None, 0)]
+  {
+    let query = conn.query_mut(qid).expect("the query");
+    t.put(query.key_row_mut(), "id", &id.to_string());
+    let tid = conn
+      .start_transaction(TransactionHint::Any, Some(&t.def))
+      .expect("a transaction");
+    let write = WriteKeyArgs {
+      kind: WriteKind::Delete,
+      abort_option: AbortOption::IgnoreError,
+      ..WriteKeyArgs::default()
+    };
+    conn.write_key(qid, tid, &write).expect("the delete");
+    conn.commit_transaction(tid).expect("commit");
+    let state = finish(&mut conn, tid);
+    let query_error = conn.query(qid).expect("the query").error();
+    conn.close_transaction(tid).expect("close");
+    assert_eq!(state, CommitState::Committed, "row {}", id);
+    assert_eq!(query_error.map(|e| e.code), want, "row {}", id);
+    let rows = count_of(&format!(
+      "SELECT COUNT(*) FROM {}.ref_api WHERE id = {}",
+      db, id
+    ));
+    assert_eq!(rows, left, "row {}", id);
+  }
+
+  // A scan would end on a check's code: it refuses the program, on a
+  // connection and as a shape, and keeps the filter it had.
+  let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+  let e = conn
+    .set_scan_program(scan, Some(&program))
+    .expect_err("a scan with checks");
+  assert_eq!(e.code, err::IC_ERROR_NOT_SUPPORTED);
+  let shape = ScanShape::new(&t.def, &t.rec).expect("a scan shape");
+  let e = shape
+    .with_program(&program)
+    .expect_err("a shape with checks");
+  assert_eq!(e.code, err::IC_ERROR_NOT_SUPPORTED);
+}
+
+#[test]
+fn refuse_through_an_executor_each_operation_says_its_check() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_ref().is_none() {
+    return;
+  }
+  let db = IC_IT_DB;
+  let executor = executor_with(&cluster, 64, 256);
+  let mut submitter = executor.submitter();
+  let te = bind_through(&submitter, "ref_api");
+  let id_column = te.def.field_id("id").expect("id");
+  let key_rec = Record::default_for(&te.def, Some(&[id_column])).expect("key");
+  let program = ref_program(&te.def, true);
+  let shape = OpShape::new(&te.def, &key_rec, &key_rec)
+    .expect("a shape")
+    .with_program(&program)
+    .expect("with the program");
+
+  // Four updates that ignore errors, in one transaction: row 1 passes,
+  // the others each say the check they missed, and it commits.
+  let mut request = Request::new();
+  for id in 1..=4 {
+    let mut op = KeyOp::write(&shape, WriteKind::Update);
+    op.set_abort_option(AbortOption::IgnoreError);
+    op.set_input(0, 5).expect("the version");
+    op.set_input(1, 50).expect("the amount");
+    text_row::put_value(&key_rec, 0, &id.to_string(), op.key_row_mut())
+      .expect("id");
+    request.push(op);
+  }
+  submitter.execute(&mut request).expect("run the request");
+  assert_eq!(request.commit_state(), CommitState::Committed);
+  let said: Vec<Option<i32>> = request
+    .ops()
+    .iter()
+    .map(|op| op.error().map(|e| e.code))
+    .collect();
+  assert_eq!(
+    said,
+    [
+      None,
+      Some(IC_IT_REF_BALANCE),
+      Some(IC_IT_REF_VERSION),
+      Some(IC_IT_REF_BALANCE)
+    ]
+  );
+  let balance =
+    count_of(&format!("SELECT balance FROM {}.ref_api WHERE id = 1", db));
+  assert_eq!(balance, 50);
+
+  // One that aborts on error, the writes' default: the request fails
+  // with the check's code, and row 1's update goes with it.
+  let mut request = Request::new();
+  for id in [1, 3] {
+    let mut op = KeyOp::write(&shape, WriteKind::Update);
+    op.set_input(0, 5).expect("the version");
+    op.set_input(1, 50).expect("the amount");
+    text_row::put_value(&key_rec, 0, &id.to_string(), op.key_row_mut())
+      .expect("id");
+    request.push(op);
+  }
+  let outcome = submitter.execute(&mut request);
+  assert_eq!(request.commit_state(), CommitState::RolledBack);
+  let mut said: bool = false;
+  let op_error = request.ops()[1].error();
+  for e in [outcome.err(), request.error(), op_error]
+    .into_iter()
+    .flatten()
+  {
+    if e.code == IC_IT_REF_VERSION {
+      said = true;
+    }
+  }
+  assert!(said, "6001 said: {:?} {:?}", request.error(), op_error);
+  let balance =
+    count_of(&format!("SELECT balance FROM {}.ref_api WHERE id = 1", db));
+  assert_eq!(balance, 50, "row 1's update rolled back with it");
+}
+
+// ---- Instructions: programs with loops (phase 11.6) ----
+
+/// The code [`loop_times`] refuses a negative count with.
+const IC_IT_LOOP_NEGATIVE: i32 = 6001;
+/// What the data node ends a program with that runs too long.
+const IC_IT_LOOP_TOO_LONG: i32 = 886;
+
+/// Make and fill the `loop_api` table: row 1 is 7 six times, row 2 has
+/// a NULL val, row 3 a negative n, row 5 is 3 four times; with
+/// `runaway`, row 4 turns a hundred thousand times.
+fn fill_loop(runaway: bool) -> Option<()> {
+  let more = if runaway {
+    ", (4, 1, 100000, NULL)"
+  } else {
+    ""
+  };
+  mysql(&format!(
+    "CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.loop_api;
+     CREATE TABLE {db}.loop_api (
+       id INT NOT NULL PRIMARY KEY,
+       val INT, n INT NOT NULL, w INT
+     ) ENGINE=NDB;
+     INSERT INTO {db}.loop_api VALUES
+       (1, 7, 6, NULL), (2, NULL, 6, NULL), (3, 7, -1, NULL),
+       (5, 3, 4, NULL){more};",
+    db = IC_IT_DB,
+    more = more
+  ))?;
+  Some(())
+}
+
+/// r2 = val × the count, by adding val the count's times: the count is
+/// n, or input 0 with `from_input`. A NULL val is refused as a missed
+/// condition is, a negative count with 6001. Then, with `writes`,
+/// w = r2 and the row passes; without, it passes if r2 >= input 1.
+fn loop_times(
+  def: &Arc<TableDef>,
+  from_input: bool,
+  writes: bool,
+) -> Arc<Program> {
+  let val = def.field_id("val").expect("val");
+  let n = def.field_id("n").expect("n");
+  let w = def.field_id("w").expect("w");
+  let mut b = InstructionBuilder::new(def);
+  let again = b.label();
+  let done = b.label();
+  let no_value = b.label();
+  let negative = b.label();
+  b.read_column(0, val);
+  b.jump_if_null(0, no_value);
+  if from_input {
+    b.read_input(1, 0);
+  } else {
+    b.read_column(1, n);
+  }
+  b.set_integer(2, 0);
+  b.set_integer(3, 0);
+  b.jump_if(Cmp::Lt, 1, 3, negative);
+  b.place(again);
+  b.jump_if(Cmp::Ge, 3, 1, done);
+  b.add(2, 2, 0);
+  b.add_integer(3, 3, 1);
+  b.jump(again);
+  b.place(done);
+  if writes {
+    b.write_column(w, 2);
+  } else {
+    b.read_input(4, 1);
+    b.jump_if(Cmp::Lt, 2, 4, no_value);
+  }
+  b.accept();
+  b.place(no_value);
+  b.refuse();
+  b.place(negative);
+  if writes {
+    b.refuse_with(IC_IT_LOOP_NEGATIVE as u32);
+  } else {
+    // A scan takes no code of the application's own.
+    b.refuse();
+  }
+  b.finish().expect("the program")
+}
+
+/// Update row `id` of `loop_api` with the program on `guarded`, as a
+/// transaction of its own: how it ended, and the query's and the
+/// transaction's errors.
+fn loop_update(
+  conn: &mut ApidConnection,
+  t: &Table,
+  key_rec: &Record,
+  guarded: QueryId,
+  id: i64,
+  option: AbortOption,
+) -> (CommitState, Option<IcError>, Option<IcError>) {
+  let query = conn.query_mut(guarded).expect("the query");
+  text_row::put_value(key_rec, 0, &id.to_string(), query.key_row_mut())
+    .expect("id");
+  let tid = conn
+    .start_transaction(TransactionHint::Any, Some(&t.def))
+    .expect("a transaction");
+  let write = WriteKeyArgs {
+    kind: WriteKind::Update,
+    abort_option: option,
+    ..WriteKeyArgs::default()
+  };
+  conn
+    .write_key(guarded, tid, &write)
+    .expect("the guarded update");
+  conn.commit_transaction(tid).expect("commit");
+  let state = finish(conn, tid);
+  let query_error = conn.query(guarded).expect("the query").error();
+  let trans_error = conn.transaction(tid).expect("the transaction").error();
+  conn.close_transaction(tid).expect("close");
+  (state, query_error, trans_error)
+}
+
+/// True if either error is `code`.
+fn loop_said(
+  code: i32,
+  query_error: Option<IcError>,
+  trans_error: Option<IcError>,
+) -> bool {
+  [query_error, trans_error]
+    .into_iter()
+    .flatten()
+    .any(|e| e.code == code)
+}
+
+#[test]
+fn loop_an_update_multiplies_by_adding_in_the_data_node() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_loop(true).is_none() {
+    return;
+  }
+  let db = IC_IT_DB;
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "loop_api");
+  let id_column = t.def.field_id("id").expect("id");
+  let key_rec = Record::default_for(&t.def, Some(&[id_column])).expect("key");
+  let program = loop_times(&t.def, false, true);
+  assert!(program.writes());
+  assert!(program.own_codes());
+  let guarded = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+  conn
+    .query_mut(guarded)
+    .expect("the query")
+    .set_program(Some(&program))
+    .expect("the program");
+  let w_of = |id: i64| {
+    mysql(&format!(
+      "SELECT IFNULL(w, -1) FROM {}.loop_api WHERE id = {}",
+      db, id
+    ))
+    .expect("w")
+    .trim()
+    .parse::<i64>()
+    .expect("a number")
+  };
+
+  for (option, aborts) in [
+    (AbortOption::Default, true),
+    (AbortOption::IgnoreError, false),
+  ] {
+    // Row 2, a NULL val: the plain refusal, 7500 or 626 by the option.
+    let (state, qe, te) =
+      loop_update(&mut conn, &t, &key_rec, guarded, 2, option);
+    let what = format!("aborts {}: {:?} {:?}", aborts, qe, te);
+    if aborts {
+      assert_eq!(state, CommitState::RolledBack, "{}", what);
+      assert!(loop_said(7500, qe, te), "{}", what);
+    } else {
+      assert_eq!(state, CommitState::Committed, "{}", what);
+      assert_eq!(
+        qe.map(|e| e.code),
+        Some(key_op::IC_NDB_ERROR_NO_SUCH_ROW as i32),
+        "{}",
+        what
+      );
+    }
+    // Row 3, a negative count: the code of the program's own, either
+    // way.
+    let (state, qe, te) =
+      loop_update(&mut conn, &t, &key_rec, guarded, 3, option);
+    let what = format!("aborts {}: {:?} {:?}", aborts, qe, te);
+    assert!(loop_said(IC_IT_LOOP_NEGATIVE, qe, te), "{}", what);
+    assert!(!loop_said(7500, qe, te), "{}", what);
+    if aborts {
+      assert_eq!(state, CommitState::RolledBack, "{}", what);
+    } else {
+      assert_eq!(state, CommitState::Committed, "{}", what);
+    }
+    // Row 4 turns a hundred thousand times: the data node ends the
+    // program, and the operation fails with 886.
+    let (state, qe, te) =
+      loop_update(&mut conn, &t, &key_rec, guarded, 4, option);
+    let what = format!("aborts {}: {:?} {:?}", aborts, qe, te);
+    assert!(loop_said(IC_IT_LOOP_TOO_LONG, qe, te), "{}", what);
+    if aborts {
+      assert_eq!(state, CommitState::RolledBack, "{}", what);
+    } else {
+      // The operation fails alone, as with any error it ignores.
+      assert_eq!(state, CommitState::Committed, "{}", what);
+      assert_eq!(qe.map(|e| e.code), Some(IC_IT_LOOP_TOO_LONG), "{}", what);
+    }
+  }
+  assert_eq!(w_of(2), -1);
+  assert_eq!(w_of(3), -1);
+  assert_eq!(w_of(4), -1);
+
+  // Rows 1 and 5 pass: 7 six times, 3 four times, after the program
+  // that ran too long as before it.
+  let (state, qe, te) =
+    loop_update(&mut conn, &t, &key_rec, guarded, 1, AbortOption::Default);
+  assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+  assert!(qe.is_none(), "{:?}", qe);
+  assert_eq!(w_of(1), 42);
+  let (state, qe, te) = loop_update(
+    &mut conn,
+    &t,
+    &key_rec,
+    guarded,
+    5,
+    AbortOption::IgnoreError,
+  );
+  assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+  assert!(qe.is_none(), "{:?}", qe);
+  assert_eq!(w_of(5), 12);
+
+  // The count from input 0: one program, a count for each operation.
+  let counted = loop_times(&t.def, true, true);
+  let query = conn.query_mut(guarded).expect("the query");
+  query.set_program(Some(&counted)).expect("the program");
+  for (turns, product) in [(0i64, 0i64), (1, 7), (1000, 7000)] {
+    let query = conn.query_mut(guarded).expect("the query");
+    query.set_input(0, turns).expect("the count");
+    let (state, qe, te) =
+      loop_update(&mut conn, &t, &key_rec, guarded, 1, AbortOption::Default);
+    assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+    assert_eq!(w_of(1), product, "{} turns", turns);
+  }
+  // 3000 turns are run, 5000 are more than the data node runs on a
+  // row: seen on RonDB 26.10.1, 3996 turns passed and 3997 did not.
+  let query = conn.query_mut(guarded).expect("the query");
+  query.set_input(0, 3000).expect("the count");
+  let (state, qe, te) =
+    loop_update(&mut conn, &t, &key_rec, guarded, 1, AbortOption::Default);
+  assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+  assert_eq!(w_of(1), 21000);
+  let query = conn.query_mut(guarded).expect("the query");
+  query.set_input(0, 5000).expect("the count");
+  let (state, qe, te) =
+    loop_update(&mut conn, &t, &key_rec, guarded, 1, AbortOption::Default);
+  assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+  assert!(loop_said(IC_IT_LOOP_TOO_LONG, qe, te), "{:?} {:?}", qe, te);
+  assert_eq!(w_of(1), 21000);
+}
+
+#[test]
+fn loop_a_scan_filters_by_a_loop_and_ends_on_one_too_long() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_loop(false).is_none() {
+    return;
+  }
+  let db = IC_IT_DB;
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "loop_api");
+  let filter = loop_times(&t.def, false, false);
+  assert!(!filter.writes());
+  assert!(!filter.own_codes());
+  let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+  conn
+    .set_scan_program(scan, Some(&filter))
+    .expect("the filter");
+  let args = ScanArgs::default();
+
+  // val × n is 42 for row 1 and 12 for row 5; rows 2 and 3 are
+  // refused before the loop.
+  for (least, expect) in [(12i64, vec![1i64, 5]), (13, vec![1]), (43, vec![])] {
+    conn.set_scan_input(scan, 1, least).expect("the least");
+    let (mut ids, _, error) = scan_ids(&mut conn, &t, scan, &args);
+    ids.sort_unstable();
+    assert!(error.is_none(), "{:?}", error);
+    assert_eq!(ids, expect, "at least {}", least);
+  }
+
+  // A row whose loop runs too long ends the scan with 886.
+  mysql(&format!(
+    "INSERT INTO {}.loop_api VALUES (4, 1, 100000, NULL)",
+    db
+  ))
+  .expect("the runaway row");
+  conn.set_scan_input(scan, 1, 12).expect("the least");
+  let (_, _, error) = scan_ids(&mut conn, &t, scan, &args);
+  assert_eq!(
+    error.map(|e| e.code),
+    Some(IC_IT_LOOP_TOO_LONG),
+    "the scan ends with the program's error"
+  );
+  conn.free_scan(scan).expect("free the scan");
+}
+
+// ---- Bitwise values and instructions (phase 11.7) ----
+
+/// What the data node says of a shift by more than 63 bits.
+const IC_IT_BITS_SHIFT: i32 = 891;
+
+/// Make and fill the `bits_api` table: (id, val, n, w, big).
+fn fill_bits() -> Option<()> {
+  mysql(&format!(
+    "CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.bits_api;
+     CREATE TABLE {db}.bits_api (
+       id INT NOT NULL PRIMARY KEY,
+       val INT, n INT NOT NULL, w BIGINT, big BIGINT UNSIGNED
+     ) ENGINE=NDB;
+     INSERT INTO {db}.bits_api VALUES
+       (1, 12, 10, 0, 0xF000000000000000), (2, -12, 2, 0, 1),
+       (3, NULL, 1, 0, NULL), (4, 182, 64, 0, 5);",
+    db = IC_IT_DB
+  ))?;
+  Some(())
+}
+
+/// Row `id`'s w, `None` for NULL.
+fn bits_w(id: i64) -> Option<i64> {
+  let text = mysql(&format!(
+    "SELECT IFNULL(w, 'NULL') FROM {}.bits_api WHERE id = {}",
+    IC_IT_DB, id
+  ))
+  .expect("w");
+  match text.trim() {
+    "NULL" => None,
+    number => Some(number.parse().expect("a number")),
+  }
+}
+
+#[test]
+fn bits_values_of_a_program_are_what_the_data_node_makes_of_them() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_bits().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "bits_api");
+  let id_column = t.def.field_id("id").expect("id");
+  let val = t.def.field_id("val").expect("val");
+  let n = t.def.field_id("n").expect("n");
+  let w = t.def.field_id("w").expect("w");
+  let big = t.def.field_id("big").expect("big");
+  let key_rec = Record::default_for(&t.def, Some(&[id_column])).expect("key");
+  let guarded = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+
+  // w = val with n, for each: rows 1 and 2 are (12, 10) and (-12, 2),
+  // and row 3 has a NULL val, which makes w NULL.
+  type Make = fn(&mut ProgramBuilder, Value, Value) -> Value;
+  type Expect = fn(i64, i64) -> i64;
+  let cases: [(&str, Make, Expect); 7] = [
+    ("and", |b, x, y| b.bit_and(x, y), |x, y| x & y),
+    ("or", |b, x, y| b.bit_or(x, y), |x, y| x | y),
+    ("xor", |b, x, y| b.bit_xor(x, y), |x, y| x ^ y),
+    ("not", |b, x, _| b.bit_not(x), |x, _| !x),
+    ("shift left", |b, x, y| b.shift_left(x, y), |x, y| x << y),
+    // A signed value keeps its sign.
+    ("shift right", |b, x, y| b.shift_right(x, y), |x, y| x >> y),
+    // With integers, which stand in the instructions themselves.
+    (
+      "integers",
+      |b, x, _| {
+        let five = b.integer(5);
+        let two = b.integer(2);
+        let one = b.integer(1);
+        let mask = b.integer(0xFFF);
+        let mixed = b.bit_xor(x, five);
+        let shifted = b.shift_left(mixed, two);
+        let set = b.bit_or(shifted, one);
+        b.bit_and(set, mask)
+      },
+      |x, _| (((x ^ 5) << 2) | 1) & 0xFFF,
+    ),
+  ];
+  for (name, make, expect) in cases {
+    let mut b = ProgramBuilder::new(&t.def);
+    let x = b.column(val);
+    let y = b.column(n);
+    let value = make(&mut b, x, y);
+    b.assign(w, value);
+    let program = b.finish(None).expect("the program");
+    let query = conn.query_mut(guarded).expect("the query");
+    query.set_program(Some(&program)).expect("the program");
+    for (id, x, y) in [(1i64, 12i64, 10i64), (2, -12, 2)] {
+      let (state, qe, te) =
+        loop_update(&mut conn, &t, &key_rec, guarded, id, AbortOption::Default);
+      assert_eq!(state, CommitState::Committed, "{}: {:?} {:?}", name, qe, te);
+      assert_eq!(
+        bits_w(id),
+        Some(expect(x, y)),
+        "{} of {} and {}",
+        name,
+        x,
+        y
+      );
+    }
+    let (state, qe, te) =
+      loop_update(&mut conn, &t, &key_rec, guarded, 3, AbortOption::Default);
+    assert_eq!(state, CommitState::Committed, "{}: {:?} {:?}", name, qe, te);
+    assert_eq!(bits_w(3), None, "{} of NULL", name);
+    mysql(&format!(
+      "UPDATE {}.bits_api SET w = 0 WHERE id = 3",
+      IC_IT_DB
+    ))
+    .expect("w back");
+  }
+
+  // A value of an unsigned column is unsigned: shifted right it fills
+  // with zeros, where a signed one would keep its sign.
+  let mut b = ProgramBuilder::new(&t.def);
+  let x = b.column(big);
+  let sixty = b.integer(60);
+  let top = b.shift_right(x, sixty);
+  b.assign(w, top);
+  let program = b.finish(None).expect("the program");
+  let query = conn.query_mut(guarded).expect("the query");
+  query.set_program(Some(&program)).expect("the program");
+  let (state, qe, te) =
+    loop_update(&mut conn, &t, &key_rec, guarded, 1, AbortOption::Default);
+  assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+  assert_eq!(bits_w(1), Some(15));
+
+  // The count's sign counts too: row 2's val is -12 and its big 1, an
+  // unsigned count, which makes the shift one of an unsigned value,
+  // filled with zeros.
+  let mut b = ProgramBuilder::new(&t.def);
+  let x = b.column(val);
+  let count = b.column(big);
+  let top = b.shift_right(x, count);
+  b.assign(w, top);
+  let program = b.finish(None).expect("the program");
+  let query = conn.query_mut(guarded).expect("the query");
+  query.set_program(Some(&program)).expect("the program");
+  let (state, qe, te) =
+    loop_update(&mut conn, &t, &key_rec, guarded, 2, AbortOption::Default);
+  assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+  assert_eq!(bits_w(2), Some(((-12i64 as u64) >> 1) as i64));
+
+  // A shift whose answer is known without it is made all the same:
+  // 1 shifted by input 0 is never NULL, and a count of 64 still fails
+  // the operation, where 3 lets the update through.
+  let mut b = ProgramBuilder::new(&t.def);
+  let one = b.integer(1);
+  let by = b.input(0);
+  let shifted = b.shift_left(one, by);
+  let top = b.is_not_null(shifted);
+  let seven = b.integer(7);
+  b.assign(w, seven);
+  let program = b.finish(Some(top)).expect("the program");
+  let query = conn.query_mut(guarded).expect("the query");
+  query.set_program(Some(&program)).expect("the program");
+  query.set_input(0, 64).expect("the count");
+  let (state, qe, te) =
+    loop_update(&mut conn, &t, &key_rec, guarded, 1, AbortOption::Default);
+  assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+  assert!(loop_said(IC_IT_BITS_SHIFT, qe, te), "{:?} {:?}", qe, te);
+  assert_eq!(bits_w(1), Some(15));
+  let query = conn.query_mut(guarded).expect("the query");
+  query.set_input(0, 3).expect("the count");
+  let (state, qe, te) =
+    loop_update(&mut conn, &t, &key_rec, guarded, 1, AbortOption::Default);
+  assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+  assert_eq!(bits_w(1), Some(7));
+
+  // Row 4's n is 64, which is no count of bits: the operation fails.
+  let mut b = ProgramBuilder::new(&t.def);
+  let x = b.column(val);
+  let y = b.column(n);
+  let value = b.shift_left(x, y);
+  b.assign(w, value);
+  let program = b.finish(None).expect("the program");
+  let query = conn.query_mut(guarded).expect("the query");
+  query.set_program(Some(&program)).expect("the program");
+  let (state, qe, te) =
+    loop_update(&mut conn, &t, &key_rec, guarded, 4, AbortOption::Default);
+  assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+  assert!(loop_said(IC_IT_BITS_SHIFT, qe, te), "{:?} {:?}", qe, te);
+  assert_eq!(bits_w(4), Some(0));
+
+  // A scan's filter: the rows whose val has every bit of input 0.
+  let mut b = ProgramBuilder::new(&t.def);
+  let x = b.column(val);
+  let mask = b.input(0);
+  let masked = b.bit_and(x, mask);
+  let top = b.compare(Cmp::Eq, masked, mask);
+  let filter = b.finish(Some(top)).expect("the filter");
+  let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+  conn
+    .set_scan_program(scan, Some(&filter))
+    .expect("the filter");
+  for (mask, expect) in [(4i64, vec![1i64, 2, 4]), (8, vec![1]), (1, vec![])] {
+    conn.set_scan_input(scan, 0, mask).expect("the mask");
+    let (mut ids, _, error) =
+      scan_ids(&mut conn, &t, scan, &ScanArgs::default());
+    ids.sort_unstable();
+    assert!(error.is_none(), "{:?}", error);
+    assert_eq!(ids, expect, "mask {}", mask);
+  }
+  conn.free_scan(scan).expect("free the scan");
+}
+
+#[test]
+fn bits_a_loop_counts_the_bits_set() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_bits().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "bits_api");
+  let id_column = t.def.field_id("id").expect("id");
+  let val = t.def.field_id("val").expect("val");
+  let n = t.def.field_id("n").expect("n");
+  let w = t.def.field_id("w").expect("w");
+  let key_rec = Record::default_for(&t.def, Some(&[id_column])).expect("key");
+
+  // w = the bits set in val: the lowest added, val shifted right by
+  // one, until nothing is left. A NULL val and a negative one are
+  // refused.
+  let mut b = InstructionBuilder::new(&t.def);
+  let again = b.label();
+  let done = b.label();
+  let no = b.label();
+  b.read_column(0, val);
+  b.jump_if_null(0, no);
+  b.set_integer(1, 0);
+  b.set_integer(2, 0);
+  b.jump_if(Cmp::Lt, 0, 1, no);
+  b.place(again);
+  b.jump_if(Cmp::Eq, 0, 1, done);
+  b.bit_and_integer(3, 0, 1);
+  b.add(2, 2, 3);
+  b.shift_right_integer(0, 0, 1);
+  b.jump(again);
+  b.place(done);
+  b.write_column(w, 2);
+  b.accept();
+  b.place(no);
+  b.refuse();
+  let program = b.finish().expect("the program");
+  let guarded = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+  let query = conn.query_mut(guarded).expect("the query");
+  query.set_program(Some(&program)).expect("the program");
+  for (id, bits) in [(1i64, 2i64), (4, 5)] {
+    let (state, qe, te) =
+      loop_update(&mut conn, &t, &key_rec, guarded, id, AbortOption::Default);
+    assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+    assert_eq!(bits_w(id), Some(bits), "row {}", id);
+  }
+  for id in [2i64, 3] {
+    let (state, qe, te) =
+      loop_update(&mut conn, &t, &key_rec, guarded, id, AbortOption::Default);
+    assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+    assert!(loop_said(7500, qe, te), "row {}: {:?} {:?}", id, qe, te);
+  }
+
+  // Every instruction on registers: w = ((val AND n) OR (val XOR n))
+  // shifted left by 2, right by 1, and inverted. For row 1, 12 and 10.
+  let mut b = InstructionBuilder::new(&t.def);
+  b.read_column(0, val);
+  b.read_column(1, n);
+  b.bit_and(2, 0, 1);
+  b.bit_xor(3, 0, 1);
+  b.bit_or(2, 2, 3);
+  b.set_integer(4, 2);
+  b.shift_left(2, 2, 4);
+  b.set_integer(4, 1);
+  b.shift_right(2, 2, 4);
+  b.bit_or_integer(2, 2, 0x100);
+  b.bit_xor_integer(2, 2, 0x101);
+  b.shift_left_integer(2, 2, 3);
+  b.bit_not(2, 2);
+  b.write_column(w, 2);
+  b.accept();
+  let program = b.finish().expect("the program");
+  let query = conn.query_mut(guarded).expect("the query");
+  query.set_program(Some(&program)).expect("the program");
+  let (state, qe, te) =
+    loop_update(&mut conn, &t, &key_rec, guarded, 1, AbortOption::Default);
+  assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+  let both: i64 = (12 & 10) | (12 ^ 10);
+  let moved: i64 = (both << 2) >> 1;
+  assert_eq!(bits_w(1), Some(!(((moved | 0x100) ^ 0x101) << 3)));
+}
+
+// ---- Products, divisions and what is over (phase 11.8) ----
+
+/// What the data node says of a result that does not fit 64 bits.
+const IC_IT_MATH_OVERFLOW: i32 = 854;
+/// What the data node says of a divisor of 0.
+const IC_IT_MATH_ZERO: i32 = 887;
+
+/// Make and fill the `math_api` table: (id, val, n, w, big, wide).
+fn fill_math() -> Option<()> {
+  mysql(&format!(
+    "CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.math_api;
+     CREATE TABLE {db}.math_api (
+       id INT NOT NULL PRIMARY KEY,
+       val INT, n INT NOT NULL, w BIGINT, big BIGINT UNSIGNED,
+       wide BIGINT
+     ) ENGINE=NDB;
+     INSERT INTO {db}.math_api VALUES
+       (1, 45, 7, 0, 18446744073709551615, 1),
+       (2, -45, 7, 0, 3, 1), (3, NULL, 1, 0, NULL, NULL),
+       (4, 40, 0, 0, 5, 1),
+       (5, 1, -1, 0, 1, -9223372036854775808);",
+    db = IC_IT_DB
+  ))?;
+  Some(())
+}
+
+/// Row `id`'s w, `None` for NULL.
+fn math_w(id: i64) -> Option<i64> {
+  let text = mysql(&format!(
+    "SELECT IFNULL(w, 'NULL') FROM {}.math_api WHERE id = {}",
+    IC_IT_DB, id
+  ))
+  .expect("w");
+  match text.trim() {
+    "NULL" => None,
+    number => Some(number.parse().expect("a number")),
+  }
+}
+
+#[test]
+fn math_values_of_a_program_are_what_the_data_node_makes_of_them() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_math().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "math_api");
+  let id_column = t.def.field_id("id").expect("id");
+  let val = t.def.field_id("val").expect("val");
+  let n = t.def.field_id("n").expect("n");
+  let w = t.def.field_id("w").expect("w");
+  let big = t.def.field_id("big").expect("big");
+  let wide = t.def.field_id("wide").expect("wide");
+  let key_rec = Record::default_for(&t.def, Some(&[id_column])).expect("key");
+  let guarded = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+  // Set `program`, update row `id` by it, and say how it went.
+  let mut update = |program: &Arc<Program>, id: i64, input: Option<i64>| {
+    let query = conn.query_mut(guarded).expect("the query");
+    query.set_program(Some(program)).expect("the program");
+    if let Some(input) = input {
+      query.set_input(0, input).expect("the input");
+    }
+    loop_update(&mut conn, &t, &key_rec, guarded, id, AbortOption::Default)
+  };
+
+  // w = val with n, for each: rows 1 and 2 are (45, 7) and (-45, 7),
+  // and row 3 has a NULL val, which makes w NULL. What is over of a
+  // division is dropped, and has the sign of what was divided.
+  type Make = fn(&mut ProgramBuilder, Value, Value) -> Value;
+  type Expect = fn(i64, i64) -> i64;
+  let cases: [(&str, Make, Expect); 4] = [
+    ("multiply", |b, x, y| b.multiply(x, y), |x, y| x * y),
+    ("divide", |b, x, y| b.divide(x, y), |x, y| x / y),
+    ("remainder", |b, x, y| b.remainder(x, y), |x, y| x % y),
+    // With integers: those that fit stand in the instructions
+    // themselves, on either side of a product; -3 goes by a register.
+    (
+      "integers",
+      |b, x, _| {
+        let hundred = b.integer(100);
+        let seven = b.integer(7);
+        let thousand = b.integer(1000);
+        let minus = b.integer(-3);
+        let product = b.multiply(hundred, x);
+        let share = b.divide(product, seven);
+        let over = b.remainder(share, thousand);
+        b.multiply(over, minus)
+      },
+      |x, _| (100 * x / 7 % 1000) * -3,
+    ),
+  ];
+  for (name, make, expect) in cases {
+    let mut b = ProgramBuilder::new(&t.def);
+    let x = b.column(val);
+    let y = b.column(n);
+    let value = make(&mut b, x, y);
+    b.assign(w, value);
+    let program = b.finish(None).expect("the program");
+    for (id, x, y) in [(1i64, 45i64, 7i64), (2, -45, 7)] {
+      let (state, qe, te) = update(&program, id, None);
+      assert_eq!(state, CommitState::Committed, "{}: {:?} {:?}", name, qe, te);
+      assert_eq!(
+        math_w(id),
+        Some(expect(x, y)),
+        "{} of {} and {}",
+        name,
+        x,
+        y
+      );
+    }
+    let (state, qe, te) = update(&program, 3, None);
+    assert_eq!(state, CommitState::Committed, "{}: {:?} {:?}", name, qe, te);
+    assert_eq!(math_w(3), None, "{} of NULL", name);
+    mysql(&format!(
+      "UPDATE {}.math_api SET w = 0 WHERE id = 3",
+      IC_IT_DB
+    ))
+    .expect("w back");
+  }
+
+  // A value of an unsigned column is unsigned: row 1's big is the
+  // greatest of 64 bits, and halved it is the greatest signed one,
+  // where a signed -1 halved would be 0.
+  let unsigned = |make: Make| {
+    let mut b = ProgramBuilder::new(&t.def);
+    let x = b.column(big);
+    let y = b.column(val);
+    let value = make(&mut b, x, y);
+    b.assign(w, value);
+    b.finish(None).expect("the program")
+  };
+  let halved = unsigned(|b, x, _| {
+    let two = b.integer(2);
+    b.divide(x, two)
+  });
+  let (state, qe, te) = update(&halved, 1, None);
+  assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+  assert_eq!(math_w(1), Some(i64::MAX));
+  let over = unsigned(|b, x, _| {
+    let thousand = b.integer(1000);
+    b.remainder(x, thousand)
+  });
+  let (state, qe, te) = update(&over, 1, None);
+  assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+  assert_eq!(math_w(1), Some((u64::MAX % 1000) as i64));
+  // An unsigned value with a signed one below 0 gives a signed result:
+  // row 2's big is 3 and its val -45.
+  let mixed: [(Make, i64); 3] = [
+    (|b, x, y| b.multiply(x, y), -135),
+    (|b, x, y| b.divide(y, x), -15),
+    (|b, x, y| b.remainder(y, x), 0),
+  ];
+  for (make, expect) in mixed {
+    let (state, qe, te) = update(&unsigned(make), 2, None);
+    assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+    assert_eq!(math_w(2), Some(expect));
+  }
+
+  // What does not fit 64 bits fails the operation: the greatest
+  // unsigned value doubled, and the least signed one divided by -1,
+  // which is row 5's wide and n.
+  let doubled = unsigned(|b, x, _| {
+    let two = b.integer(2);
+    b.multiply(x, two)
+  });
+  let (state, qe, te) = update(&doubled, 1, None);
+  assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+  assert!(loop_said(IC_IT_MATH_OVERFLOW, qe, te), "{:?} {:?}", qe, te);
+  for divides in [true, false] {
+    let mut b = ProgramBuilder::new(&t.def);
+    let x = b.column(wide);
+    let y = b.column(n);
+    let value = if divides {
+      b.divide(x, y)
+    } else {
+      b.remainder(x, y)
+    };
+    b.assign(w, value);
+    let program = b.finish(None).expect("the program");
+    let (state, qe, te) = update(&program, 5, None);
+    assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+    assert!(loop_said(IC_IT_MATH_OVERFLOW, qe, te), "{:?} {:?}", qe, te);
+    assert_eq!(math_w(5), Some(0));
+
+    // Row 4's n is 0, which is no divisor: the operation fails.
+    let mut b = ProgramBuilder::new(&t.def);
+    let x = b.column(val);
+    let y = b.column(n);
+    let value = if divides {
+      b.divide(x, y)
+    } else {
+      b.remainder(x, y)
+    };
+    b.assign(w, value);
+    let program = b.finish(None).expect("the program");
+    let (state, qe, te) = update(&program, 4, None);
+    assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+    assert!(loop_said(IC_IT_MATH_ZERO, qe, te), "{:?} {:?}", qe, te);
+    assert_eq!(math_w(4), Some(0));
+  }
+
+  // A sum that does not fit fails the same way: row 5's wide is the
+  // least signed value, and 1 less is none.
+  let mut b = ProgramBuilder::new(&t.def);
+  let x = b.column(wide);
+  let one = b.integer(1);
+  let less = b.subtract(x, one);
+  b.assign(w, less);
+  let program = b.finish(None).expect("the program");
+  let (state, qe, te) = update(&program, 5, None);
+  assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+  assert!(loop_said(IC_IT_MATH_OVERFLOW, qe, te), "{:?} {:?}", qe, te);
+
+  // By two registers too: row 5's wide and itself.
+  let mut b = ProgramBuilder::new(&t.def);
+  let x = b.column(wide);
+  let sum = b.add(x, x);
+  b.assign(w, sum);
+  let program = b.finish(None).expect("the program");
+  let (state, qe, te) = update(&program, 5, None);
+  assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+  assert!(loop_said(IC_IT_MATH_OVERFLOW, qe, te), "{:?} {:?}", qe, te);
+
+  // And with the integer in the instruction: the least signed value
+  // less 1 and doubled, the greatest unsigned one and 1, each of
+  // which does not fit; and a divisor of 0 from a register, row 4's n.
+  type Step = fn(&mut InstructionBuilder);
+  let steps: [(u32, i64, Step, i32); 5] = [
+    (
+      wide,
+      5,
+      |b| b.subtract_integer(0, 0, 1),
+      IC_IT_MATH_OVERFLOW,
+    ),
+    (
+      wide,
+      5,
+      |b| b.multiply_integer(0, 0, 2),
+      IC_IT_MATH_OVERFLOW,
+    ),
+    (big, 1, |b| b.add_integer(0, 0, 1), IC_IT_MATH_OVERFLOW),
+    (big, 1, |b| b.multiply_integer(0, 0, 3), IC_IT_MATH_OVERFLOW),
+    (n, 4, |b| b.remainder(0, 0, 0), IC_IT_MATH_ZERO),
+  ];
+  for (column, id, step, said) in steps {
+    let mut b = InstructionBuilder::new(&t.def);
+    b.read_column(0, column);
+    step(&mut b);
+    b.write_column(w, 0);
+    b.accept();
+    let program = b.finish().expect("the program");
+    let (state, qe, te) = update(&program, id, None);
+    assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+    assert!(loop_said(said, qe, te), "row {}: {:?} {:?}", id, qe, te);
+  }
+
+  // A division whose answer is known without it is made all the same:
+  // 6 divided by input 0 is never NULL, and a divisor of 0 still fails
+  // the operation, where 3 lets the update through.
+  let mut b = ProgramBuilder::new(&t.def);
+  let six = b.integer(6);
+  let by = b.input(0);
+  let share = b.divide(six, by);
+  let top = b.is_not_null(share);
+  let seven = b.integer(7);
+  b.assign(w, seven);
+  let program = b.finish(Some(top)).expect("the program");
+  let (state, qe, te) = update(&program, 4, Some(0));
+  assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+  assert!(loop_said(IC_IT_MATH_ZERO, qe, te), "{:?} {:?}", qe, te);
+  assert_eq!(math_w(4), Some(0));
+  let (state, qe, te) = update(&program, 4, Some(3));
+  assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+  assert_eq!(math_w(4), Some(7));
+
+  // An operation that ignores errors fails with the same codes, and
+  // its transaction commits with the row as it was: a divisor of 0 on
+  // row 4, and what does not fit on row 5.
+  for (id, divisor, said) in
+    [(4i64, n, IC_IT_MATH_ZERO), (5, n, IC_IT_MATH_OVERFLOW)]
+  {
+    let mut b = ProgramBuilder::new(&t.def);
+    let x = b.column(wide);
+    let y = b.column(divisor);
+    let share = b.divide(x, y);
+    b.assign(w, share);
+    let program = b.finish(None).expect("the program");
+    let before = math_w(id);
+    let query = conn.query_mut(guarded).expect("the query");
+    query.set_program(Some(&program)).expect("the program");
+    let (state, qe, te) = loop_update(
+      &mut conn,
+      &t,
+      &key_rec,
+      guarded,
+      id,
+      AbortOption::IgnoreError,
+    );
+    assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+    assert_eq!(qe.map(|e| e.code), Some(said), "row {}", id);
+    assert_eq!(math_w(id), before, "row {}", id);
+  }
+
+  // A scan's filter: the rows whose val input 0 divides. Row 3's NULL
+  // val is no such row, and a divisor of 0 ends the scan.
+  let mut b = ProgramBuilder::new(&t.def);
+  let x = b.column(val);
+  let by = b.input(0);
+  let over = b.remainder(x, by);
+  let zero = b.integer(0);
+  let top = b.compare(Cmp::Eq, over, zero);
+  let filter = b.finish(Some(top)).expect("the filter");
+  let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+  conn
+    .set_scan_program(scan, Some(&filter))
+    .expect("the filter");
+  let args = ScanArgs::default();
+  for (by, expect) in [
+    (5i64, vec![1i64, 2, 4]),
+    (8, vec![4]),
+    (1, vec![1, 2, 4, 5]),
+    (7, vec![]),
+  ] {
+    conn.set_scan_input(scan, 0, by).expect("the divisor");
+    let (mut ids, _, error) = scan_ids(&mut conn, &t, scan, &args);
+    ids.sort_unstable();
+    assert!(error.is_none(), "{:?}", error);
+    assert_eq!(ids, expect, "divided by {}", by);
+  }
+  conn.set_scan_input(scan, 0, 0).expect("the divisor");
+  let (_, _, error) = scan_ids(&mut conn, &t, scan, &args);
+  assert_eq!(error.map(|e| e.code), Some(IC_IT_MATH_ZERO));
+  conn.free_scan(scan).expect("free the scan");
+}
+
+#[test]
+fn math_a_loop_adds_the_digits() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_math().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "math_api");
+  let id_column = t.def.field_id("id").expect("id");
+  let val = t.def.field_id("val").expect("val");
+  let n = t.def.field_id("n").expect("n");
+  let w = t.def.field_id("w").expect("w");
+  let key_rec = Record::default_for(&t.def, Some(&[id_column])).expect("key");
+
+  // w = the sum of val's digits, times n: the last digit is what is
+  // over of val ÷ 10, and val ÷ 10 is the rest, until nothing is left.
+  // A NULL val is refused with a code of the application's own.
+  let mut b = InstructionBuilder::new(&t.def);
+  let again = b.label();
+  let done = b.label();
+  let no = b.label();
+  b.read_column(0, val);
+  b.jump_if_null(0, no);
+  b.set_integer(1, 0);
+  b.set_integer(2, 0);
+  b.place(again);
+  b.jump_if(Cmp::Eq, 0, 1, done);
+  b.remainder_integer(3, 0, 10);
+  b.add(2, 2, 3);
+  b.divide_integer(0, 0, 10);
+  b.jump(again);
+  b.place(done);
+  b.read_column(4, n);
+  b.multiply(2, 2, 4);
+  b.write_column(w, 2);
+  b.accept();
+  b.place(no);
+  b.refuse_with(6077);
+  let program = b.finish().expect("the program");
+  let guarded = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+  let query = conn.query_mut(guarded).expect("the query");
+  query.set_program(Some(&program)).expect("the program");
+  // 45 has 4 + 5, and -45 has -4 and -5; row 4's n is 0.
+  for (id, sum) in [(1i64, 63i64), (2, -63), (4, 0), (5, -1)] {
+    let (state, qe, te) =
+      loop_update(&mut conn, &t, &key_rec, guarded, id, AbortOption::Default);
+    assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+    assert_eq!(math_w(id), Some(sum), "row {}", id);
+  }
+  let (state, qe, te) =
+    loop_update(&mut conn, &t, &key_rec, guarded, 3, AbortOption::Default);
+  assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+  assert!(loop_said(6077, qe, te), "{:?} {:?}", qe, te);
+
+  // Every instruction on registers: w = ((val × n) ÷ 4) with what is
+  // over of val ÷ n added, times 3, ÷ 2, and what is over of that ÷
+  // 100. For row 1, 45 and 7.
+  let mut b = InstructionBuilder::new(&t.def);
+  b.read_column(0, val);
+  b.read_column(1, n);
+  b.multiply(2, 0, 1);
+  b.set_integer(3, 4);
+  b.divide(2, 2, 3);
+  b.remainder(3, 0, 1);
+  b.add(2, 2, 3);
+  b.multiply_integer(2, 2, 3);
+  b.divide_integer(2, 2, 2);
+  b.remainder_integer(2, 2, 100);
+  b.write_column(w, 2);
+  b.accept();
+  let program = b.finish().expect("the program");
+  let query = conn.query_mut(guarded).expect("the query");
+  query.set_program(Some(&program)).expect("the program");
+  let (state, qe, te) =
+    loop_update(&mut conn, &t, &key_rec, guarded, 1, AbortOption::Default);
+  assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+  assert_eq!(math_w(1), Some((45 * 7 / 4 + 45 % 7) * 3 / 2 % 100));
+
+  // A divisor of 0 in a register fails the operation: row 4's n.
+  let (state, qe, te) =
+    loop_update(&mut conn, &t, &key_rec, guarded, 4, AbortOption::Default);
+  assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+  assert!(loop_said(IC_IT_MATH_ZERO, qe, te), "{:?} {:?}", qe, te);
+}
+
+// ---- LIKE and NOT LIKE (phase 11.9) ----
+
+/// Make and fill the `like_api` table: (id, name, code, bin, note, w,
+/// dflt, fix, wide, lat). Row 3 is all NULLs and row 6 all empty.
+fn fill_like() -> Option<()> {
+  mysql(&format!(
+    r"SET NAMES utf8mb4;
+     CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.like_api;
+     CREATE TABLE {db}.like_api (
+       id INT NOT NULL PRIMARY KEY,
+       name VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci,
+       code CHAR(6) CHARACTER SET latin1 COLLATE latin1_swedish_ci,
+       bin VARBINARY(20),
+       note VARCHAR(300) CHARACTER SET latin1 COLLATE latin1_bin,
+       w INT,
+       dflt VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci,
+       fix BINARY(4),
+       wide VARBINARY(300),
+       lat VARCHAR(10) CHARACTER SET latin1 COLLATE latin1_swedish_ci
+     ) ENGINE=NDB;
+     INSERT INTO {db}.like_api VALUES
+       (1, 'r1 alpha', 'abc', 'Abc', 'Hello World', 0,
+        'r1 alpha', 'ab', 'Abc', 'smör'),
+       (2, 'R12', 'abd', 'abc', 'hello', 0, 'R12', 'abcd', 'abc', 'smor'),
+       (3, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL),
+       (4, 'r2', 'x', 'a%c', '100% sure', 0, 'r2', 'x', 'a%c', 'x\\'),
+       (5, 'smörgås', 'a_c', 'a\\c', 'under_score', 0,
+        'smörgås', 'a_', 'a\\c', 'SMÖR'),
+       (6, '', '', '', '', 0, '', '', '', '');",
+    db = IC_IT_DB
+  ))?;
+  Some(())
+}
+
+/// Row `id`'s w.
+fn like_w(id: i64) -> i64 {
+  count_of(&format!(
+    "SELECT w FROM {}.like_api WHERE id = {}",
+    IC_IT_DB, id
+  ))
+}
+
+/// The ids MySQL finds with `column` LIKE `pattern`, or NOT LIKE.
+fn like_sql(column: &str, pattern: &str, not: bool) -> Vec<i64> {
+  let text = mysql(&format!(
+    "SET NAMES utf8mb4;
+     SELECT id FROM {}.like_api WHERE {} {} '{}' ORDER BY id",
+    IC_IT_DB,
+    column,
+    if not { "NOT LIKE" } else { "LIKE" },
+    pattern.replace('\\', "\\\\")
+  ))
+  .expect("the ids");
+  text
+    .split_whitespace()
+    .map(|id| id.parse().expect("an id"))
+    .collect()
+}
+
+#[test]
+fn like_a_scan_finds_the_rows_mysql_finds() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_like().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "like_api");
+  let args = ScanArgs::default();
+  // The rows whose column is not NULL.
+  let all: [i64; 5] = [1, 2, 4, 5, 6];
+
+  // Each pattern with the rows it matches. NOT LIKE finds the others
+  // but row 3, whose NULLs neither finds.
+  let cases: [(&str, &str, &[i64]); 35] = [
+    // VARCHAR, a collation that takes r for R and o for ö.
+    ("name", "r1%", &[1, 2]),
+    ("name", "r_", &[4]),
+    ("name", "%", &[1, 2, 4, 5, 6]),
+    ("name", "_", &[]),
+    ("name", "%A", &[1]),
+    // One _ for one character, of two bytes too.
+    ("name", "sm_rg_s", &[5]),
+    ("name", "SMORGAS", &[5]),
+    // CHAR: the spaces a value is filled with are no part of it.
+    ("code", "abc", &[1]),
+    ("code", "ab_", &[1, 2]),
+    ("code", "a_c", &[1, 5]),
+    ("code", "a\\_c", &[5]),
+    ("code", "abc   ", &[]),
+    // VARBINARY: bytes, so A is not a.
+    ("bin", "abc", &[2]),
+    ("bin", "a%c", &[2, 4, 5]),
+    ("bin", "a\\%c", &[4]),
+    ("bin", "a\\\\c", &[5]),
+    // VARCHAR(300), two length bytes, a collation of bytes.
+    ("note", "%o%", &[1, 2, 5]),
+    ("note", "H%", &[1]),
+    ("note", "100\\% %", &[4]),
+    ("note", "%\\_%", &[5]),
+    // The collation a table has when none is named.
+    ("dflt", "r1%", &[1, 2]),
+    ("dflt", "R_", &[4]),
+    ("dflt", "%", &[1, 2, 4, 5, 6]),
+    ("dflt", "sm_rg_s", &[5]),
+    ("dflt", "SMORGAS", &[5]),
+    // BINARY: filled with zero bytes, which are part of its value.
+    ("fix", "ab%", &[1, 2]),
+    ("fix", "abcd", &[2]),
+    ("fix", "ab", &[]),
+    ("fix", "a\\_%", &[5]),
+    ("fix", "____", &[1, 2, 4, 5, 6]),
+    // VARBINARY(300), two length bytes.
+    ("wide", "a%c", &[2, 4, 5]),
+    ("wide", "A__", &[1]),
+    // A pattern in latin1, whose ö is one byte and no o; and one that
+    // ends in the escape character, which then stands for itself.
+    ("lat", "sm\u{f6}r", &[1, 5]),
+    ("lat", "sm_r", &[1, 2, 5]),
+    ("lat", "x\\", &[4]),
+  ];
+  for (column, pattern, expect) in cases {
+    let id = t.def.field_id(column).expect("the column");
+    // The pattern as the column's character set has it.
+    let wire: Vec<u8> = if column == "lat" {
+      pattern.chars().map(|c| c as u8).collect()
+    } else {
+      pattern.as_bytes().to_vec()
+    };
+    let others: Vec<i64> = all
+      .iter()
+      .copied()
+      .filter(|id| !expect.contains(id))
+      .collect();
+    assert_eq!(like_sql(column, pattern, false), expect, "{}", pattern);
+    assert_eq!(like_sql(column, pattern, true), others, "{}", pattern);
+    for not in [false, true] {
+      let wanted = if not { &others[..] } else { expect };
+      // As a condition.
+      let mut b = ProgramBuilder::new(&t.def);
+      let c = b.column(id);
+      let top = if not {
+        b.not_like(c, &wire)
+      } else {
+        b.like(c, &wire)
+      };
+      let filter = b.finish(Some(top)).expect("the filter");
+      let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+      conn
+        .set_scan_program(scan, Some(&filter))
+        .expect("the filter");
+      let (mut ids, _, error) = scan_ids(&mut conn, &t, scan, &args);
+      ids.sort_unstable();
+      assert!(error.is_none(), "{:?}", error);
+      assert_eq!(ids, wanted, "{} {} not {}", column, pattern, not);
+      conn.free_scan(scan).expect("free the scan");
+      // As an instruction that jumps to the ACCEPT.
+      let mut b = InstructionBuilder::new(&t.def);
+      let yes = b.label();
+      if not {
+        b.jump_if_not_like(id, &wire, yes);
+      } else {
+        b.jump_if_like(id, &wire, yes);
+      }
+      b.refuse();
+      b.place(yes);
+      b.accept();
+      let filter = b.finish().expect("the filter");
+      let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+      conn
+        .set_scan_program(scan, Some(&filter))
+        .expect("the filter");
+      let (mut ids, _, error) = scan_ids(&mut conn, &t, scan, &args);
+      ids.sort_unstable();
+      assert!(error.is_none(), "{:?}", error);
+      assert_eq!(ids, wanted, "{} {} not {}", column, pattern, not);
+      conn.free_scan(scan).expect("free the scan");
+    }
+  }
+
+  // With other terms: name LIKE 'r%' AND code NOT LIKE 'x%' is rows 1
+  // and 2; with OR name IS NULL, row 3 too; and NOT of the AND is
+  // rows 4, 5 and 6, row 3's being unknown.
+  let name = t.def.field_id("name").expect("name");
+  let code = t.def.field_id("code").expect("code");
+  type Make = fn(&mut ProgramBuilder, Cond, Value) -> Cond;
+  let shapes: [(Make, &[i64]); 3] = [
+    (|_, both, _| both, &[1, 2]),
+    (
+      |b, both, n| {
+        let none = b.is_null(n);
+        b.or(both, none)
+      },
+      &[1, 2, 3],
+    ),
+    (|b, both, _| b.not(both), &[4, 5, 6]),
+  ];
+  for (make, expect) in shapes {
+    let mut b = ProgramBuilder::new(&t.def);
+    let n = b.column(name);
+    let c = b.column(code);
+    let x = b.like(n, b"r%");
+    let y = b.not_like(c, b"x%");
+    let both = b.and(x, y);
+    let top = make(&mut b, both, n);
+    let filter = b.finish(Some(top)).expect("the filter");
+    let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+    conn
+      .set_scan_program(scan, Some(&filter))
+      .expect("the filter");
+    let (mut ids, _, error) = scan_ids(&mut conn, &t, scan, &args);
+    ids.sort_unstable();
+    assert!(error.is_none(), "{:?}", error);
+    assert_eq!(ids, expect);
+    conn.free_scan(scan).expect("free the scan");
+  }
+}
+
+#[test]
+fn like_an_update_is_guarded_by_a_pattern() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_like().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "like_api");
+  let id_column = t.def.field_id("id").expect("id");
+  let name = t.def.field_id("name").expect("name");
+  let note = t.def.field_id("note").expect("note");
+  let w = t.def.field_id("w").expect("w");
+  let key_rec = Record::default_for(&t.def, Some(&[id_column])).expect("key");
+  let guarded = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+
+  // w = 7 where name LIKE 'r1%', and the row is refused with 6005
+  // unless its note has an o: row 1 passes both, row 2's name is
+  // R12 and its note hello, row 4's note has no o, and row 3's NULL
+  // note is no note with one.
+  let mut b = ProgramBuilder::new(&t.def);
+  let n = b.column(name);
+  let text = b.column(note);
+  let has = b.like(text, b"%o%");
+  b.refuse_unless(has, 6005);
+  let top = b.like(n, b"r1%");
+  let seven = b.integer(7);
+  b.assign(w, seven);
+  let program = b.finish(Some(top)).expect("the program");
+  let query = conn.query_mut(guarded).expect("the query");
+  query.set_program(Some(&program)).expect("the program");
+  for id in [1i64, 2] {
+    let (state, qe, te) =
+      loop_update(&mut conn, &t, &key_rec, guarded, id, AbortOption::Default);
+    assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+    assert_eq!(like_w(id), 7, "row {}", id);
+  }
+  for id in [3i64, 4] {
+    let (state, qe, te) =
+      loop_update(&mut conn, &t, &key_rec, guarded, id, AbortOption::Default);
+    assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+    assert!(loop_said(6005, qe, te), "row {}: {:?} {:?}", id, qe, te);
+    assert_eq!(like_w(id), 0, "row {}", id);
+  }
+  // Row 5 has an o and no such name: the condition does not hold.
+  let (state, qe, te) =
+    loop_update(&mut conn, &t, &key_rec, guarded, 5, AbortOption::Default);
+  assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+  assert!(loop_said(7500, qe, te), "{:?} {:?}", qe, te);
+
+  // By instructions, each way out with a code of its own: w = 9 for a
+  // name like 'r_', 6012 for one that is not, and 6011 for a NULL,
+  // which neither jump takes.
+  let mut b = InstructionBuilder::new(&t.def);
+  let yes = b.label();
+  let no = b.label();
+  b.jump_if_like(name, b"r_", yes);
+  b.jump_if_not_like(name, b"r_", no);
+  b.refuse_with(6011);
+  b.place(yes);
+  b.set_integer(0, 9);
+  b.write_column(w, 0);
+  b.accept();
+  b.place(no);
+  b.refuse_with(6012);
+  let program = b.finish().expect("the program");
+  let query = conn.query_mut(guarded).expect("the query");
+  query.set_program(Some(&program)).expect("the program");
+  let (state, qe, te) =
+    loop_update(&mut conn, &t, &key_rec, guarded, 4, AbortOption::Default);
+  assert_eq!(state, CommitState::Committed, "{:?} {:?}", qe, te);
+  assert_eq!(like_w(4), 9);
+  for (id, said) in [(1i64, 6012), (3, 6011), (6, 6012)] {
+    let (state, qe, te) =
+      loop_update(&mut conn, &t, &key_rec, guarded, id, AbortOption::Default);
+    assert_eq!(state, CommitState::RolledBack, "{:?} {:?}", qe, te);
+    assert!(loop_said(said, qe, te), "row {}: {:?} {:?}", id, qe, te);
+  }
+}
+
+// ---- Small integers, copies and memory (phases 11.10 to 11.12) ----
+
+/// What the data node says of a place that is not in memory.
+const IC_IT_MEM_PLACE: i32 = 877;
+/// What it says of a register that is NULL or of the wrong kind.
+const IC_IT_MEM_REGISTER: i32 = 878;
+/// What it says of a part of no bytes.
+const IC_IT_MEM_PART: i32 = 875;
+
+/// Make and fill the `mem_api` table: (id, val, w, bin, wide, fix,
+/// big, out, lng). Row 3 is all NULLs.
+fn fill_mem() -> Option<()> {
+  mysql(&format!(
+    "CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.mem_api;
+     CREATE TABLE {db}.mem_api (
+       id INT NOT NULL PRIMARY KEY,
+       val INT, w BIGINT, bin VARBINARY(20), wide VARBINARY(300),
+       fix BINARY(8), big BIGINT UNSIGNED, `out` VARBINARY(40),
+       lng VARBINARY(300)
+     ) ENGINE=NDB;
+     INSERT INTO {db}.mem_api VALUES
+       (1, 16909060, 0, 'abcde', 'Hello, wide world', 'ABCDEFGH',
+        18446744073709551615, 'start', 'New York'),
+       (2, -2, 0, '', '', 'ab', 7, NULL, NULL),
+       (3, NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL),
+       (4, 5, 0, x'FF00FE', REPEAT('z', 300), 'abcdefgh', 0, 'x',
+        REPEAT('y', 290));",
+    db = IC_IT_DB
+  ))?;
+  Some(())
+}
+
+/// Row `id`'s `column` in hexadecimal, `NULL` for a NULL.
+fn mem_hex(column: &str, id: i64) -> String {
+  mysql(&format!(
+    "SELECT IFNULL(HEX(`{}`), 'NULL') FROM {}.mem_api WHERE id = {}",
+    column, IC_IT_DB, id
+  ))
+  .expect("the column")
+  .trim()
+  .to_string()
+}
+
+/// What an update of row `id` by a program came to: w after it, or
+/// the code it failed with.
+struct MemRun<'a> {
+  conn: &'a mut ApidConnection,
+  t: &'a Table,
+  key_rec: &'a Record,
+  guarded: QueryId,
+  w: u32,
+}
+
+impl MemRun<'_> {
+  /// Run `program` on row `id`: Ok if it committed.
+  fn run(&mut self, program: &Arc<Program>, id: i64) -> Result<(), i32> {
+    let query = self.conn.query_mut(self.guarded).expect("the query");
+    query.set_program(Some(program)).expect("the program");
+    let (state, qe, te) = loop_update(
+      self.conn,
+      self.t,
+      self.key_rec,
+      self.guarded,
+      id,
+      AbortOption::Default,
+    );
+    if state == CommitState::Committed {
+      return Ok(());
+    }
+    Err(qe.or(te).map(|e| e.code).unwrap_or(0))
+  }
+
+  /// The instructions of `body`, then w = register 7: w after an
+  /// update of row `id`, or the code it failed with.
+  fn value(
+    &mut self,
+    id: i64,
+    body: &dyn Fn(&mut InstructionBuilder),
+  ) -> Result<Option<i64>, i32> {
+    let mut b = InstructionBuilder::new(&self.t.def);
+    body(&mut b);
+    b.write_column(self.w, 7);
+    b.accept();
+    let program = b.finish().expect("the program");
+    self.run(&program, id)?;
+    let text = mysql(&format!(
+      "SELECT IFNULL(w, 'NULL') FROM {}.mem_api WHERE id = {}",
+      IC_IT_DB, id
+    ))
+    .expect("w");
+    Ok(match text.trim() {
+      "NULL" => None,
+      number => Some(number.parse().expect("a number")),
+    })
+  }
+}
+
+#[test]
+fn reg_a_register_is_copied_and_compared_with_a_small_integer() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_mem().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "mem_api");
+  let id_column = t.def.field_id("id").expect("id");
+  let val = t.def.field_id("val").expect("val");
+  let big = t.def.field_id("big").expect("big");
+  let w = t.def.field_id("w").expect("w");
+  let key_rec = Record::default_for(&t.def, Some(&[id_column])).expect("key");
+  let guarded = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+  let mut m = MemRun {
+    conn: &mut conn,
+    t: &t,
+    key_rec: &key_rec,
+    guarded,
+    w,
+  };
+
+  // A copy is the value, a NULL too, and an unsigned one stays so:
+  // row 1's big is the greatest, which a signed column shows as -1.
+  let copied = |column: u32| {
+    move |b: &mut InstructionBuilder| {
+      b.read_column(0, column);
+      b.copy(7, 0);
+    }
+  };
+  assert_eq!(m.value(1, &copied(val)), Ok(Some(16909060)));
+  assert_eq!(m.value(2, &copied(val)), Ok(Some(-2)));
+  assert_eq!(m.value(3, &copied(val)), Ok(None));
+  assert_eq!(m.value(1, &copied(big)), Ok(Some(-1)));
+  // The copy of an unsigned value is unsigned: greater than 63, where
+  // a signed -1 would be less.
+  let kept = |b: &mut InstructionBuilder| {
+    let yes = b.label();
+    let end = b.label();
+    b.read_column(0, big);
+    b.copy(1, 0);
+    b.set_integer(7, 0);
+    b.jump_if_integer(Cmp::Gt, 1, 63, yes);
+    b.jump(end);
+    b.place(yes);
+    b.set_integer(7, 1);
+    b.place(end);
+  };
+  assert_eq!(m.value(1, &kept), Ok(Some(1)));
+
+  // w = 1 where val compares with the integer as asked, else 0. Row
+  // 4's val is 5 and row 2's -2, which is less than 0 as a signed
+  // value is.
+  let compared = |cmp: Cmp, value: u32| {
+    move |b: &mut InstructionBuilder| {
+      let yes = b.label();
+      let end = b.label();
+      b.read_column(0, val);
+      b.set_integer(7, 0);
+      b.jump_if_integer(cmp, 0, value, yes);
+      b.jump(end);
+      b.place(yes);
+      b.set_integer(7, 1);
+      b.place(end);
+    }
+  };
+  let cases: [(i64, Cmp, u32, i64); 16] = [
+    (4, Cmp::Eq, 5, 1),
+    (4, Cmp::Eq, 6, 0),
+    (4, Cmp::Ne, 5, 0),
+    (4, Cmp::Ne, 0, 1),
+    (4, Cmp::Lt, 6, 1),
+    (4, Cmp::Lt, 5, 0),
+    (4, Cmp::Le, 5, 1),
+    (4, Cmp::Le, 4, 0),
+    (4, Cmp::Gt, 4, 1),
+    (4, Cmp::Gt, 5, 0),
+    (4, Cmp::Ge, 5, 1),
+    (4, Cmp::Ge, 63, 0),
+    (2, Cmp::Lt, 0, 1),
+    (2, Cmp::Ge, 0, 0),
+    (1, Cmp::Gt, 63, 1),
+    (1, Cmp::Le, 63, 0),
+  ];
+  for (id, cmp, value, expect) in cases {
+    assert_eq!(
+      m.value(id, &compared(cmp, value)),
+      Ok(Some(expect)),
+      "row {} {:?} {}",
+      id,
+      cmp,
+      value
+    );
+  }
+  // A NULL register compared fails the operation.
+  assert_eq!(m.value(3, &compared(Cmp::Eq, 0)), Err(IC_IT_MEM_REGISTER));
+}
+
+#[test]
+fn mem_columns_are_read_into_memory_and_memory_into_registers() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_mem().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "mem_api");
+  let id_column = t.def.field_id("id").expect("id");
+  let val = t.def.field_id("val").expect("val");
+  let bin = t.def.field_id("bin").expect("bin");
+  let wide = t.def.field_id("wide").expect("wide");
+  let fix = t.def.field_id("fix").expect("fix");
+  let big = t.def.field_id("big").expect("big");
+  let w = t.def.field_id("w").expect("w");
+  let key_rec = Record::default_for(&t.def, Some(&[id_column])).expect("key");
+  let guarded = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+  let mut m = MemRun {
+    conn: &mut conn,
+    t: &t,
+    key_rec: &key_rec,
+    guarded,
+    w,
+  };
+  use MemoryWidth::{I64, U16, U32, U8};
+
+  // The size of a column read whole: its bytes with its length bytes,
+  // one for a VARBINARY(20) and two for a VARBINARY(300); NULL for a
+  // NULL column.
+  let size_of = |column: u32| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, 0);
+      b.read_column_to_memory(column, 0, 7);
+    }
+  };
+  for (column, id, expect) in [
+    (bin, 1i64, Some(6i64)),
+    (wide, 1, Some(19)),
+    (fix, 1, Some(8)),
+    (val, 1, Some(4)),
+    (big, 1, Some(8)),
+    (bin, 2, Some(1)),
+    (wide, 2, Some(2)),
+    (wide, 4, Some(302)),
+    (bin, 3, None),
+    (val, 3, None),
+  ] {
+    assert_eq!(
+      m.value(id, &size_of(column)),
+      Ok(expect),
+      "column {} of row {}",
+      column,
+      id
+    );
+  }
+
+  // What is read stands 4 bytes after the place asked for: `column`
+  // read to 0, then register 7 = memory at `offset`.
+  let read = |column: u32, width: MemoryWidth, offset: u16| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, 0);
+      b.read_column_to_memory(column, 0, 1);
+      b.load(width, 7, offset);
+    }
+  };
+  let abcd = i64::from(u32::from_le_bytes(*b"abcd"));
+  let fixed = i64::from_le_bytes(*b"ABCDEFGH");
+  for (column, width, offset, expect) in [
+    // bin is 05 'abcde': its length byte, then its bytes.
+    (bin, U8, 4u16, 5i64),
+    (bin, U8, 5, 97),
+    (bin, U16, 5, 97 + 98 * 256),
+    (bin, U32, 5, abcd),
+    // wide's two length bytes, 17 and 0.
+    (wide, U16, 4, 17),
+    (wide, U8, 6, i64::from(b'H')),
+    // A fixed column has no length bytes; an integer is its bytes.
+    (fix, I64, 4, fixed),
+    (val, U32, 4, 16909060),
+    (big, I64, 4, -1),
+  ] {
+    assert_eq!(
+      m.value(1, &read(column, width, offset)),
+      Ok(Some(expect)),
+      "column {} at {}",
+      column,
+      offset
+    );
+  }
+  // The same with the place in a register, and a length of two bytes.
+  let read_at = |column: u32, width: MemoryWidth, offset: i64| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, 0);
+      b.read_column_to_memory(column, 0, 1);
+      b.set_integer(2, offset);
+      b.load_at(width, 7, 2);
+    }
+  };
+  for (column, width, offset, expect) in [
+    (bin, U8, 5i64, 97i64),
+    (bin, U16, 5, 97 + 98 * 256),
+    (bin, U32, 5, abcd),
+    (fix, I64, 4, fixed),
+  ] {
+    assert_eq!(
+      m.value(1, &read_at(column, width, offset)),
+      Ok(Some(expect))
+    );
+  }
+  let length = |b: &mut InstructionBuilder| {
+    b.set_integer(0, 0);
+    b.read_column_to_memory(wide, 0, 1);
+    b.set_integer(2, 4);
+    b.load_size(7, 2);
+  };
+  assert_eq!(m.value(1, &length), Ok(Some(17)));
+  assert_eq!(m.value(4, &length), Ok(Some(300)));
+
+  // A part of a column: `count` bytes from byte `from` on, the length
+  // bytes being the first; register 7 = the bytes read, or with
+  // `first` the first of them.
+  let part = |column: u32, from: i64, count: i64, first: bool| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, 8);
+      b.set_integer(1, from);
+      b.set_integer(2, count);
+      b.read_column_part(column, 0, 1, 2, 7);
+      if first {
+        b.load(U8, 7, 12);
+      }
+    }
+  };
+  for (id, column, from, count, first, expect) in [
+    (1i64, bin, 0i64, 1i64, false, Some(1i64)),
+    (1, bin, 0, 1, true, Some(5)),
+    (1, bin, 1, 3, false, Some(3)),
+    // Fewer where the column ends before; past its end there is
+    // nothing, which the register says as it says a NULL column.
+    (1, bin, 4, 10, false, Some(2)),
+    (1, bin, 6, 4, false, None),
+    (1, bin, 10, 4, false, None),
+    (4, wide, 292, 20, false, Some(10)),
+    // A column of a fixed size gives the bytes asked for.
+    (1, fix, 2, 3, false, Some(3)),
+    (1, fix, 2, 3, true, Some(i64::from(b'C'))),
+    (1, fix, 6, 9, false, Some(2)),
+    (3, bin, 0, 1, false, None),
+  ] {
+    assert_eq!(
+      m.value(id, &part(column, from, count, first)),
+      Ok(expect),
+      "row {} column {} from {} count {}",
+      id,
+      column,
+      from,
+      count
+    );
+  }
+  // A column with length bytes gives as many bytes as asked for, but
+  // on RonDB 26.10.1 its first ones, whatever `from` says (chapter
+  // 05 §9.2). Said here when it is seen, and when it is not.
+  let first = m.value(1, &part(bin, 1, 3, true));
+  match first {
+    Ok(Some(5)) => eprintln!("a part of a VARBINARY: still its first bytes"),
+    Ok(Some(97)) => eprintln!("a part of a VARBINARY: the bytes asked for"),
+    other => panic!("a part of a VARBINARY: {:?}", other),
+  }
+  // A part of no bytes is none, and an integer has no parts.
+  assert_eq!(m.value(1, &part(bin, 0, 0, false)), Err(IC_IT_MEM_PART));
+  assert_eq!(m.value(1, &part(val, 0, 1, false)), Err(IC_IT_MEM_PART));
+
+  // Bytes of the program into memory, and the register that says how
+  // many; then what a load finds there.
+  let copied = |width: Option<MemoryWidth>| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, 16);
+      b.copy_to_memory(0, 7, b"hello");
+      if let Some(width) = width {
+        b.load(width, 7, 16);
+      }
+    }
+  };
+  let hell = i64::from(u32::from_le_bytes(*b"hell"));
+  assert_eq!(m.value(1, &copied(None)), Ok(Some(5)));
+  assert_eq!(m.value(1, &copied(Some(U8))), Ok(Some(104)));
+  assert_eq!(m.value(1, &copied(Some(U32))), Ok(Some(hell)));
+  // Two bytes of it zeroed.
+  let zeroed = |b: &mut InstructionBuilder| {
+    b.set_integer(0, 16);
+    b.copy_to_memory(0, 1, b"hello");
+    b.set_integer(1, 2);
+    b.zero_memory(0, 1);
+    b.load(U32, 7, 16);
+  };
+  assert_eq!(m.value(1, &zeroed), Ok(Some(hell & !0xFFFF)));
+
+  // A register into memory and back. 1, 2 and 4 bytes are of an
+  // unsigned register, which a load of such bytes gives; 8 bytes are
+  // of a signed one, which an integer is.
+  let stored = |width: MemoryWidth, at: bool| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, 16);
+      b.copy_to_memory(0, 1, b"\xF1\xF2\xF3\xF4");
+      b.set_integer(2, 8);
+      b.zero_memory(0, 2);
+      b.set_integer(0, 16);
+      b.copy_to_memory(0, 1, b"\xF1\xF2\xF3\xF4");
+      b.load(U32, 3, 16);
+      b.set_integer(4, -5);
+      let value = if width == I64 { 4 } else { 3 };
+      if at {
+        b.set_integer(5, 32);
+        b.store_at(width, 5, value);
+      } else {
+        b.store(width, 32, value);
+      }
+      b.set_integer(2, 8);
+      b.set_integer(5, 40);
+      b.zero_memory(5, 2);
+      b.load(I64, 7, 32);
+    }
+  };
+  for at in [false, true] {
+    // Memory at 32 was not zeroed, so only the bytes stored are told.
+    let mask = |bytes: u32| (1i64 << (8 * bytes)) - 1;
+    let low = |r: Result<Option<i64>, i32>, bytes: u32| {
+      r.map(|v| v.map(|v| v & mask(bytes)))
+    };
+    assert_eq!(low(m.value(1, &stored(U8, at)), 1), Ok(Some(0xF1)));
+    assert_eq!(low(m.value(1, &stored(U16, at)), 2), Ok(Some(0xF2F1)));
+    assert_eq!(low(m.value(1, &stored(U32, at)), 4), Ok(Some(0xF4F3_F2F1)));
+    assert_eq!(m.value(1, &stored(I64, at)), Ok(Some(-5)));
+  }
+  // Any register of 8 bytes, signed or unsigned.
+  let any = |unsigned: bool| {
+    move |b: &mut InstructionBuilder| {
+      if unsigned {
+        b.read_column(1, big);
+      } else {
+        b.set_integer(1, -7);
+      }
+      b.store_register(48, 1);
+      b.load(I64, 7, 48);
+    }
+  };
+  assert_eq!(m.value(1, &any(false)), Ok(Some(-7)));
+  assert_eq!(m.value(1, &any(true)), Ok(Some(-1)));
+  // The kind of the register counts: an integer is signed and is not
+  // stored as 1 byte, an unsigned value is not stored as 8, and a
+  // NULL not at all.
+  let wrong = |case: u32| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(7, 0);
+      match case {
+        0 => {
+          b.set_integer(1, 5);
+          b.store(U8, 32, 1);
+        }
+        1 => {
+          b.read_column(1, big);
+          b.store(I64, 32, 1);
+        }
+        2 => {
+          b.set_null(1);
+          b.store_register(32, 1);
+        }
+        _ => {
+          b.set_null(1);
+          b.load_at(U8, 7, 1);
+        }
+      }
+    }
+  };
+  for case in 0..4 {
+    assert_eq!(
+      m.value(1, &wrong(case)),
+      Err(IC_IT_MEM_REGISTER),
+      "case {}",
+      case
+    );
+  }
+  // An integer made unsigned, to be stored as a byte: added to an
+  // unsigned 0, which a load of a zeroed byte gives.
+  let made = |b: &mut InstructionBuilder| {
+    b.set_integer(0, 16);
+    b.set_integer(1, 8);
+    b.zero_memory(0, 1);
+    b.load(U8, 2, 16);
+    b.set_integer(3, 200);
+    b.add(3, 3, 2);
+    b.store(U8, 17, 3);
+    b.load(U16, 7, 16);
+  };
+  assert_eq!(m.value(1, &made), Ok(Some(200 * 256)));
+  // A length of two bytes, written and read back; and none of 0.
+  let sized = |size: i64| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, 64);
+      b.set_integer(1, size);
+      b.store_size(0, 1);
+      b.load_size(7, 0);
+    }
+  };
+  assert_eq!(m.value(1, &sized(300)), Ok(Some(300)));
+  assert_eq!(m.value(1, &sized(0)), Err(IC_IT_MEM_PART));
+
+  // Places that are none: one that is no multiple of 4 for a column,
+  // one too near the end for the largest column, and one past the
+  // end.
+  let placed = |at: i64| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, at);
+      b.read_column_to_memory(bin, 0, 7);
+    }
+  };
+  assert_eq!(m.value(1, &placed(32968)), Ok(Some(6)));
+  for at in [2i64, 32972, -4] {
+    assert_eq!(m.value(1, &placed(at)), Err(IC_IT_MEM_PLACE), "at {}", at);
+  }
+  let past = |b: &mut InstructionBuilder| {
+    b.set_integer(0, 70_000);
+    b.load_at(U8, 7, 0);
+  };
+  assert_eq!(m.value(1, &past), Err(IC_IT_MEM_PLACE));
+  let copied_past = |b: &mut InstructionBuilder| {
+    b.set_integer(0, 65_534);
+    b.copy_to_memory(0, 7, b"hello");
+  };
+  assert_eq!(m.value(1, &copied_past), Err(IC_IT_MEM_PLACE));
+}
+
+#[test]
+fn mem_a_loop_adds_the_bytes_and_a_scan_filters_by_one() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_mem().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "mem_api");
+  let id_column = t.def.field_id("id").expect("id");
+  let bin = t.def.field_id("bin").expect("bin");
+  let w = t.def.field_id("w").expect("w");
+  let key_rec = Record::default_for(&t.def, Some(&[id_column])).expect("key");
+  let guarded = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+
+  // A scan's filter reads memory too: the rows whose bin starts with
+  // an a. An empty bin has its length byte alone, and a NULL none.
+  let mut b = InstructionBuilder::new(&t.def);
+  let no = b.label();
+  let yes = b.label();
+  b.set_integer(0, 0);
+  b.read_column_to_memory(bin, 0, 1);
+  b.jump_if_null(1, no);
+  b.jump_if_integer(Cmp::Lt, 1, 2, no);
+  b.load(MemoryWidth::U8, 2, 5);
+  b.read_input(3, 0);
+  b.jump_if(Cmp::Eq, 2, 3, yes);
+  b.place(no);
+  b.refuse();
+  b.place(yes);
+  b.accept();
+  let filter = b.finish().expect("the filter");
+  assert!(!filter.writes());
+  let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+  conn
+    .set_scan_program(scan, Some(&filter))
+    .expect("the filter");
+  let args = ScanArgs::default();
+  for (first, expect) in [(97i64, vec![1i64]), (255, vec![4]), (98, vec![])] {
+    conn.set_scan_input(scan, 0, first).expect("the byte");
+    let (mut ids, _, error) = scan_ids(&mut conn, &t, scan, &args);
+    ids.sort_unstable();
+    assert!(error.is_none(), "{:?}", error);
+    assert_eq!(ids, expect, "first byte {}", first);
+  }
+  conn.free_scan(scan).expect("free the scan");
+
+  // w = the sum of bin's bytes: its length from the length byte, then
+  // a byte for each turn, the place in a register. A NULL bin is
+  // refused.
+  let mut m = MemRun {
+    conn: &mut conn,
+    t: &t,
+    key_rec: &key_rec,
+    guarded,
+    w,
+  };
+  let sum = |b: &mut InstructionBuilder| {
+    let again = b.label();
+    let done = b.label();
+    let no = b.label();
+    let go = b.label();
+    b.set_integer(0, 0);
+    b.read_column_to_memory(bin, 0, 1);
+    b.jump_if_null(1, no);
+    b.jump(go);
+    b.place(no);
+    b.refuse_with(6031);
+    b.place(go);
+    b.load(MemoryWidth::U8, 1, 4);
+    b.set_integer(2, 5);
+    b.add(1, 1, 2);
+    b.set_integer(7, 0);
+    b.place(again);
+    b.jump_if(Cmp::Ge, 2, 1, done);
+    b.load_at(MemoryWidth::U8, 3, 2);
+    b.add(7, 7, 3);
+    b.add_integer(2, 2, 1);
+    b.jump(again);
+    b.place(done);
+  };
+  assert_eq!(m.value(1, &sum), Ok(Some(97 + 98 + 99 + 100 + 101)));
+  assert_eq!(m.value(4, &sum), Ok(Some(255 + 254)));
+  assert_eq!(m.value(2, &sum), Ok(Some(0)));
+  assert_eq!(m.value(3, &sum), Err(6031));
+}
+
+/// What the data node says of an append to a column of a fixed size.
+const IC_IT_MEM_FIXED: i32 = 841;
+/// What it says of more bytes than a column holds.
+const IC_IT_MEM_TOO_BIG: i32 = 842;
+/// What it says of an append of nothing.
+const IC_IT_MEM_NOTHING: i32 = 843;
+
+/// What it says of an append to a NULL column.
+const IC_IT_MEM_NULL: i32 = 829;
+
+/// The bytes in hexadecimal, as MySQL's HEX has them.
+fn hex_of(bytes: &[u8]) -> String {
+  let mut hex = String::new();
+  for byte in bytes {
+    hex.push_str(&format!("{:02X}", byte));
+  }
+  hex
+}
+
+#[test]
+fn mem_columns_are_written_from_memory() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_mem().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "mem_api");
+  let id_column = t.def.field_id("id").expect("id");
+  let val = t.def.field_id("val").expect("val");
+  let bin = t.def.field_id("bin").expect("bin");
+  let wide = t.def.field_id("wide").expect("wide");
+  let fix = t.def.field_id("fix").expect("fix");
+  let out = t.def.field_id("out").expect("out");
+  let w = t.def.field_id("w").expect("w");
+  let key_rec = Record::default_for(&t.def, Some(&[id_column])).expect("key");
+  let guarded = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+  let mut m = MemRun {
+    conn: &mut conn,
+    t: &t,
+    key_rec: &key_rec,
+    guarded,
+    w,
+  };
+  // `column` = `bytes`, which stand 4 bytes after the place in
+  // register 0: the place is 16, so they are copied to 20.
+  let write = |column: u32, bytes: &'static [u8]| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, 16);
+      b.set_integer(1, 20);
+      b.copy_to_memory(1, 2, bytes);
+      b.write_column_from_memory(column, 0, 2);
+      b.copy(7, 2);
+    }
+  };
+
+  // The bytes are the column's as it is kept: a VARBINARY(40) has a
+  // length byte first, a VARBINARY(300) two, a BINARY(8) and an INT
+  // none. Row 2's out was NULL.
+  assert_eq!(m.value(2, &write(out, b"\x03xyz")), Ok(Some(4)));
+  assert_eq!(mem_hex("out", 2), hex_of(b"xyz"));
+  assert_eq!(m.value(1, &write(out, b"\x00")), Ok(Some(1)));
+  assert_eq!(mem_hex("out", 1), "");
+  assert_eq!(m.value(1, &write(wide, b"\x05\x00hello")), Ok(Some(7)));
+  assert_eq!(mem_hex("wide", 1), hex_of(b"hello"));
+  assert_eq!(m.value(1, &write(fix, b"12345678")), Ok(Some(8)));
+  assert_eq!(mem_hex("fix", 1), hex_of(b"12345678"));
+  assert_eq!(m.value(1, &write(val, b"\x2A\x00\x00\x00")), Ok(Some(4)));
+  assert_eq!(mem_hex("val", 1), "2A");
+  // 40 bytes fill the column, and 41 are too many.
+  const FULL: &[u8; 41] = b"\x280123456789012345678901234567890123456789";
+  const OVER: &[u8; 42] = b"\x2901234567890123456789012345678901234567890";
+  assert_eq!(m.value(1, &write(out, FULL)), Ok(Some(41)));
+  assert_eq!(mem_hex("out", 1), hex_of(&FULL[1..]));
+  assert_eq!(m.value(1, &write(out, OVER)), Err(IC_IT_MEM_TOO_BIG));
+  assert_eq!(mem_hex("out", 1), hex_of(&FULL[1..]));
+
+  // A size of 0 makes the column NULL.
+  let null = |b: &mut InstructionBuilder| {
+    b.set_integer(0, 16);
+    b.set_integer(7, 0);
+    b.write_column_from_memory(out, 0, 7);
+  };
+  assert_eq!(m.value(1, &null), Ok(Some(0)));
+  assert_eq!(mem_hex("out", 1), "NULL");
+
+  // A column copied to another: read to a place, and written from it
+  // with the size the read gave. Row 4's bin is three bytes that are
+  // no characters, and row 3's a NULL, which the copy is made to be.
+  let copy = |b: &mut InstructionBuilder| {
+    let null = b.label();
+    let write = b.label();
+    b.set_integer(0, 0);
+    b.read_column_to_memory(bin, 0, 7);
+    b.jump_if_null(7, null);
+    b.jump(write);
+    b.place(null);
+    b.set_integer(7, 0);
+    b.place(write);
+    b.write_column_from_memory(out, 0, 7);
+  };
+  assert_eq!(m.value(4, &copy), Ok(Some(4)));
+  assert_eq!(mem_hex("out", 4), "FF00FE");
+  assert_eq!(m.value(2, &copy), Ok(Some(1)));
+  assert_eq!(mem_hex("out", 2), "");
+  assert_eq!(m.value(3, &copy), Ok(Some(0)));
+  assert_eq!(mem_hex("out", 3), "NULL");
+
+  // A size that is NULL, and a place that is no multiple of 4.
+  let bad = |place: i64, null: bool| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, place);
+      b.set_integer(7, 1);
+      if null {
+        b.set_null(7);
+      }
+      b.write_column_from_memory(out, 0, 7);
+      b.set_integer(7, 0);
+    }
+  };
+  assert_eq!(m.value(4, &bad(16, true)), Err(IC_IT_MEM_REGISTER));
+  assert_eq!(m.value(4, &bad(18, false)), Err(IC_IT_MEM_PLACE));
+  assert_eq!(mem_hex("out", 4), "FF00FE");
+}
+
+#[test]
+fn mem_bytes_are_appended_to_a_column_and_written_into_one() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_mem().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "mem_api");
+  let id_column = t.def.field_id("id").expect("id");
+  let fix = t.def.field_id("fix").expect("fix");
+  let out = t.def.field_id("out").expect("out");
+  let lng = t.def.field_id("lng").expect("lng");
+  let w = t.def.field_id("w").expect("w");
+  let key_rec = Record::default_for(&t.def, Some(&[id_column])).expect("key");
+  let guarded = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+  let mut m = MemRun {
+    conn: &mut conn,
+    t: &t,
+    key_rec: &key_rec,
+    guarded,
+    w,
+  };
+  // `bytes` appended to `column`: they stand 8 bytes after the place
+  // in register 0, length bytes as the column's first.
+  let append = |column: u32, bytes: &'static [u8]| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, 0);
+      b.set_integer(1, 8);
+      b.copy_to_memory(1, 7, bytes);
+      b.append_column_from_memory(column, 0, 7);
+    }
+  };
+
+  // Row 1's lng is New York, with two length bytes; its out is start,
+  // with one.
+  let apple = b"\x0F\x00, the Big Apple";
+  assert_eq!(m.value(1, &append(lng, apple)), Ok(Some(17)));
+  assert_eq!(mem_hex("lng", 1), hex_of(b"New York, the Big Apple"));
+  assert_eq!(m.value(1, &append(out, b"\x02!?")), Ok(Some(3)));
+  assert_eq!(mem_hex("out", 1), hex_of(b"start!?"));
+  // Again, on what the first left.
+  assert_eq!(m.value(1, &append(out, b"\x02!?")), Ok(Some(3)));
+  assert_eq!(mem_hex("out", 1), hex_of(b"start!?!?"));
+  // Row 4's lng has 290 bytes of 300, and 10 more fill it. One more
+  // is not tried: RonDB 26.10.1 takes it, the column is then longer
+  // than it may be, and the data node that next reads the row stops,
+  // at a restart too (chapter 05 §9.2). A program is to see that
+  // what it appends fits.
+  assert_eq!(
+    m.value(4, &append(lng, b"\x0A\x000123456789")),
+    Ok(Some(12))
+  );
+  let full = format!("{}{}", hex_of(&[b'y'; 290]), hex_of(b"0123456789"));
+  assert_eq!(mem_hex("lng", 4), full);
+  // A column of a fixed size is not appended to.
+  assert_eq!(m.value(1, &append(fix, b"ab")), Err(IC_IT_MEM_FIXED));
+  // Nothing is not appended.
+  let nothing = |b: &mut InstructionBuilder| {
+    b.set_integer(0, 0);
+    b.set_integer(7, 0);
+    b.append_column_from_memory(out, 0, 7);
+  };
+  assert_eq!(m.value(1, &nothing), Err(IC_IT_MEM_NOTHING));
+  assert_eq!(mem_hex("out", 1), hex_of(b"start!?!?"));
+  // Row 2's lng is NULL, and a NULL is not appended to.
+  assert_eq!(
+    m.value(2, &append(lng, b"\x03\x00abc")),
+    Err(IC_IT_MEM_NULL)
+  );
+  assert_eq!(mem_hex("lng", 2), "NULL");
+
+  // `bytes` written into `column` from its byte `from` on, the
+  // column's length bytes counted in `from`: they stand 8 bytes after
+  // the place, with no length bytes of their own.
+  let patch = |column: u32, from: i64, bytes: &'static [u8]| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, 0);
+      b.set_integer(1, 8);
+      b.copy_to_memory(1, 7, bytes);
+      b.set_integer(2, from);
+      b.write_column_part(column, 0, 7, 2);
+    }
+  };
+  // Over the first three bytes of New York, the Big Apple.
+  assert_eq!(m.value(1, &patch(lng, 2, b"Old")), Ok(Some(3)));
+  assert_eq!(mem_hex("lng", 1), hex_of(b"Old York, the Big Apple"));
+  // Over its end, which makes it longer.
+  assert_eq!(m.value(1, &patch(lng, 20, b"Orchard")), Ok(Some(7)));
+  assert_eq!(mem_hex("lng", 1), hex_of(b"Old York, the Big Orchard"));
+  // Into a NULL column is not tried: on RonDB 26.10.1 both data
+  // nodes stop at the commit (chapter 05 §9.2).
+  // A column of a fixed size is not written into so.
+  assert_eq!(m.value(1, &patch(fix, 0, b"ab")), Err(IC_IT_MEM_FIXED));
+}
+
+// ---- columns compared by instructions (phase 11.13) ----
+
+/// Make and fill the `col_api` table. Row 3 is all NULLs, row 6 all
+/// empty or its type's least, and row 4 is the one the others are
+/// compared with.
+fn fill_col() -> Option<()> {
+  mysql(&format!(
+    "SET NAMES utf8mb4;
+     CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.col_api;
+     CREATE TABLE {db}.col_api (
+       id INT NOT NULL PRIMARY KEY,
+       i INT, j INT, t TINYINT, b BIGINT UNSIGNED,
+       s VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci,
+       s2 VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci,
+       c CHAR(6) CHARACTER SET latin1 COLLATE latin1_swedish_ci,
+       vb VARBINARY(20), d DECIMAL(10,2), dt DATE, f DOUBLE,
+       note VARCHAR(300) CHARACTER SET latin1 COLLATE latin1_bin,
+       w BIGINT
+     ) ENGINE=NDB;
+     INSERT INTO {db}.col_api VALUES
+       (1, -5, 7, -3, 1, 'apple', 'Apple', 'abc', 'Abc', -10.50,
+        '2020-01-31', -1.5, 'Hello', 0),
+       (2, 7, 7, 0, 18446744073709551615, 'Mango', 'mango', 'mno', 'mno',
+        0.00, '2024-02-29', 0, 'hello', 0),
+       (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+        NULL, NULL, 0),
+       (4, 7, -5, 5, 4000000000, 'mango', 'kiwi', 'mno', 'mno', 12.34,
+        '2024-02-29', 2.25, 'hello', 0),
+       (5, 100, 99, 127, 4000000001, 'zebra', 'zebra', 'xyz', 'mnp',
+        12.35, '2025-12-03', 1e10, 'hellp', 0),
+       (6, 7, 8, -128, 0, '', '', '', '', 9999.99, '1999-12-31', 2.25,
+        '', 0),
+       (7, -2147483648, NULL, 5, 4000000000, 'MANGO', NULL, 'MNO', 'mn',
+        12.34, '2024-02-29', 2.250001, 'hell', 0);",
+    db = IC_IT_DB
+  ))?;
+  Some(())
+}
+
+/// The ids MySQL finds in `col_api` where `condition` holds.
+fn col_sql(condition: &str) -> Vec<i64> {
+  let text = mysql(&format!(
+    "SET NAMES utf8mb4;
+     SELECT id FROM {}.col_api WHERE {} ORDER BY id",
+    IC_IT_DB, condition
+  ))
+  .expect("the ids");
+  let mut ids: Vec<i64> = Vec::new();
+  for id in text.split_whitespace() {
+    ids.push(id.parse().expect("an id"));
+  }
+  ids
+}
+
+/// The ids a scan of `col_api` with `filter` finds, in order.
+fn col_scan(
+  conn: &mut ApidConnection,
+  t: &Table,
+  filter: &Arc<Program>,
+) -> Vec<i64> {
+  let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+  conn
+    .set_scan_program(scan, Some(filter))
+    .expect("the filter");
+  let (mut ids, _, error) = scan_ids(conn, t, scan, &ScanArgs::default());
+  ids.sort_unstable();
+  assert!(error.is_none(), "{:?}", error);
+  conn.free_scan(scan).expect("free the scan");
+  ids
+}
+
+/// Row `id` of `col_api`, as the table's record lays it out.
+fn col_row(conn: &mut ApidConnection, t: &Table, id: i64) -> Vec<u8> {
+  let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+  conn
+    .start_scan(scan, &ScanArgs::default())
+    .expect("start the scan");
+  let mut found: Option<Vec<u8>> = None;
+  while conn.next_row(scan).expect("a row") {
+    let row = conn.scan_row(scan);
+    if t.get(row, "id") == id.to_string() {
+      found = Some(row.to_vec());
+    }
+  }
+  conn.free_scan(scan).expect("free the scan");
+  found.expect("the row")
+}
+
+/// SQL's sign for a comparison.
+fn col_sign(cmp: Cmp) -> &'static str {
+  match cmp {
+    Cmp::Eq => "=",
+    Cmp::Ne => "<>",
+    Cmp::Lt => "<",
+    Cmp::Le => "<=",
+    Cmp::Gt => ">",
+    Cmp::Ge => ">=",
+  }
+}
+
+const IC_IT_COL_CMPS: [Cmp; 6] =
+  [Cmp::Eq, Cmp::Ne, Cmp::Lt, Cmp::Le, Cmp::Gt, Cmp::Ge];
+
+#[test]
+fn col_a_scan_compares_columns_of_every_type_as_mysql_does() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_col().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "col_api");
+  // Row 4's values are what each column is compared with.
+  let pivot = col_row(&mut conn, &t, 4);
+
+  let mut found_some = 0;
+  for column in ["i", "t", "b", "s", "c", "vb", "d", "dt", "f", "note"] {
+    let id = t.def.field_id(column).expect("the column");
+    for cmp in IC_IT_COL_CMPS {
+      let expect = col_sql(&format!(
+        "{c} {op} (SELECT {c} FROM {db}.col_api WHERE id = 4)",
+        c = column,
+        op = col_sign(cmp),
+        db = IC_IT_DB
+      ));
+      // Row 3's NULL is found by none of them.
+      assert!(!expect.contains(&3), "{} {:?}", column, cmp);
+      found_some += expect.len();
+      // As an instruction that jumps to the ACCEPT.
+      let mut b = InstructionBuilder::new(&t.def);
+      let yes = b.label();
+      b.jump_if_column(cmp, id, &t.rec, &pivot, yes);
+      b.refuse();
+      b.place(yes);
+      b.accept();
+      let filter = b.finish().expect("the filter");
+      let ids = col_scan(&mut conn, &t, &filter);
+      assert_eq!(ids, expect, "{} {:?}", column, cmp);
+      // And the condition the other builder makes of it says the same.
+      let mut b = ProgramBuilder::new(&t.def);
+      let c = b.column(id);
+      let k = b.constant(&t.rec, &pivot, id);
+      let top = b.compare(cmp, c, k);
+      let filter = b.finish(Some(top)).expect("the filter");
+      assert_eq!(col_scan(&mut conn, &t, &filter), expect);
+    }
+  }
+  // 10 columns, 6 rows with values: each row is found by 3 of the 6
+  // comparisons.
+  assert_eq!(found_some, 10 * 6 * 3);
+
+  // Two columns of one type: i with j, and s with s2 by a collation
+  // that takes M for m.
+  for (a, b_name) in [("i", "j"), ("s", "s2")] {
+    let x = t.def.field_id(a).expect("a");
+    let y = t.def.field_id(b_name).expect("b");
+    for cmp in IC_IT_COL_CMPS {
+      let expect = col_sql(&format!("{} {} {}", a, col_sign(cmp), b_name));
+      let mut b = InstructionBuilder::new(&t.def);
+      let yes = b.label();
+      b.jump_if_columns(cmp, x, y, yes);
+      b.refuse();
+      b.place(yes);
+      b.accept();
+      let filter = b.finish().expect("the filter");
+      let ids = col_scan(&mut conn, &t, &filter);
+      assert_eq!(ids, expect, "{} {:?} {}", a, cmp, b_name);
+    }
+  }
+  assert_eq!(col_sql("i = j"), [2]);
+  assert_eq!(col_sql("s = s2"), [1, 2, 5, 6]);
+
+  // NULL and not, of a column no register holds.
+  for column in ["s", "d", "vb", "j", "s2"] {
+    let id = t.def.field_id(column).expect("the column");
+    for null in [true, false] {
+      let expect = col_sql(&format!(
+        "{} IS {}NULL",
+        column,
+        if null { "" } else { "NOT " }
+      ));
+      let mut b = InstructionBuilder::new(&t.def);
+      let yes = b.label();
+      if null {
+        b.jump_if_column_null(id, yes);
+      } else {
+        b.jump_if_column_value(id, yes);
+      }
+      b.refuse();
+      b.place(yes);
+      b.accept();
+      let filter = b.finish().expect("the filter");
+      let ids = col_scan(&mut conn, &t, &filter);
+      assert_eq!(ids, expect, "{} null {}", column, null);
+    }
+  }
+  assert_eq!(col_sql("s2 IS NULL"), [3, 7]);
+
+  // Several in one program: s = 'mango' and not (d > 12.34), or a
+  // NULL dt, which is rows 2, 4 and 7 and row 3.
+  let s = t.def.field_id("s").expect("s");
+  let d = t.def.field_id("d").expect("d");
+  let dt = t.def.field_id("dt").expect("dt");
+  let mut b = InstructionBuilder::new(&t.def);
+  let yes = b.label();
+  let no = b.label();
+  b.jump_if_column_null(dt, yes);
+  b.jump_if_column(Cmp::Ne, s, &t.rec, &pivot, no);
+  b.jump_if_column(Cmp::Gt, d, &t.rec, &pivot, no);
+  b.place(yes);
+  b.accept();
+  b.place(no);
+  b.refuse();
+  let filter = b.finish().expect("the filter");
+  assert_eq!(col_scan(&mut conn, &t, &filter), [2, 3, 4, 7]);
+}
+
+#[test]
+fn col_a_loop_compares_a_column_of_characters() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_col().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "col_api");
+  let pivot = col_row(&mut conn, &t, 4);
+  let id_column = t.def.field_id("id").expect("id");
+  let s = t.def.field_id("s").expect("s");
+  let c = t.def.field_id("c").expect("c");
+  let w = t.def.field_id("w").expect("w");
+  let key_rec = Record::default_for(&t.def, Some(&[id_column])).expect("key");
+  let guarded = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+
+  // Three turns of a loop, each adding 2 to w where s is row 4's
+  // mango and 1 where it is not or is NULL; a row whose c is NULL is
+  // refused with a code before the loop.
+  let mut b = InstructionBuilder::new(&t.def);
+  let again = b.label();
+  let hit = b.label();
+  let next = b.label();
+  let has = b.label();
+  b.jump_if_column_value(c, has);
+  b.refuse_with(6031);
+  b.place(has);
+  b.set_integer(0, 0);
+  b.set_integer(1, 3);
+  b.place(again);
+  b.jump_if_column(Cmp::Eq, s, &t.rec, &pivot, hit);
+  b.add_integer(0, 0, 1);
+  b.jump(next);
+  b.place(hit);
+  b.add_integer(0, 0, 2);
+  b.place(next);
+  b.subtract_integer(1, 1, 1);
+  b.jump_if_integer(Cmp::Gt, 1, 0, again);
+  b.write_column(w, 0);
+  b.accept();
+  let program = b.finish().expect("the program");
+  assert!(program.writes());
+
+  let mut m = MemRun {
+    conn: &mut conn,
+    t: &t,
+    key_rec: &key_rec,
+    guarded,
+    w,
+  };
+  let w_of = |id: i64| {
+    count_of(&format!(
+      "SELECT w FROM {}.col_api WHERE id = {}",
+      IC_IT_DB, id
+    ))
+  };
+  for (id, expect) in [(2i64, 6i64), (4, 6), (7, 6), (1, 3), (5, 3), (6, 3)] {
+    assert_eq!(m.run(&program, id), Ok(()), "row {}", id);
+    assert_eq!(w_of(id), expect, "row {}", id);
+  }
+  // Row 3's c is NULL.
+  assert_eq!(m.run(&program, 3), Err(6031));
+  assert_eq!(w_of(3), 0);
+}
+
+// ---- the bits of a BIT column (phase 11.14) ----
+
+/// Make and fill the `bit_api` table: BIT columns of 5, 33, 40 and 64
+/// bits, so of one word, of two with one bit in the second, and of two
+/// whole. Row 5 is all NULLs and row 6 all zeros.
+fn fill_bit() -> Option<()> {
+  mysql(&format!(
+    "CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.bit_api;
+     CREATE TABLE {db}.bit_api (
+       id INT NOT NULL PRIMARY KEY,
+       f5 BIT(5), f33 BIT(33), f40 BIT(40), f64 BIT(64), val INT
+     ) ENGINE=NDB;
+     INSERT INTO {db}.bit_api VALUES
+       (1, b'00101', 0x100000001, 0x8000000001, 0x8000000000000001, 1),
+       (2, b'11111', 0x1FFFFFFFF, 0xFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 2),
+       (3, b'10000', 0x100000000, 0x8000000000, 0x8000000000000000, 3),
+       (4, b'00111', 0x0F0F0F0F1, 0x80F0F0F0F1, 0x0123456789ABCDEF, 4),
+       (5, NULL, NULL, NULL, NULL, 5),
+       (6, b'00000', 0, 0, 0, 6),
+       (7, b'01010', 0x0FFFFFFFE, 0x7FFFFFFFFE, 0x7FFFFFFFFFFFFFFE, 7);",
+    db = IC_IT_DB
+  ))?;
+  Some(())
+}
+
+/// The ids MySQL finds in `bit_api` where `condition` holds.
+fn bit_sql(condition: &str) -> Vec<i64> {
+  let text = mysql(&format!(
+    "SELECT id FROM {}.bit_api WHERE {} ORDER BY id",
+    IC_IT_DB, condition
+  ))
+  .expect("the ids");
+  let mut ids: Vec<i64> = Vec::new();
+  for id in text.split_whitespace() {
+    ids.push(id.parse().expect("an id"));
+  }
+  ids
+}
+
+/// Every row of `bit_api` by its id, as the table's record lays it
+/// out.
+fn bit_rows(conn: &mut ApidConnection, t: &Table) -> Vec<(i64, Vec<u8>)> {
+  let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+  conn
+    .start_scan(scan, &ScanArgs::default())
+    .expect("start the scan");
+  let mut rows: Vec<(i64, Vec<u8>)> = Vec::new();
+  while conn.next_row(scan).expect("a row") {
+    let row = conn.scan_row(scan);
+    let id: i64 = t.get(row, "id").parse().expect("an id");
+    rows.push((id, row.to_vec()));
+  }
+  conn.free_scan(scan).expect("free the scan");
+  rows.sort();
+  rows
+}
+
+#[test]
+fn bit_a_scan_tests_the_bits_of_a_column_as_mysql_does() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_bit().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "bit_api");
+  let rows = bit_rows(&mut conn, &t);
+  assert_eq!(rows.len(), 7);
+  // What MySQL makes of each test, `m` the mask.
+  let tests: [(BitTest, &str); 4] = [
+    (BitTest::AllSet, "({c} & {m}) = {m}"),
+    (BitTest::NotAllSet, "({c} & {m}) <> {m}"),
+    (BitTest::NoneSet, "({c} & {m}) = 0"),
+    (BitTest::AnySet, "({c} & {m}) <> 0"),
+  ];
+  let scan_with = |conn: &mut ApidConnection, filter: &Arc<Program>| {
+    let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+    conn
+      .set_scan_program(scan, Some(filter))
+      .expect("the filter");
+    let (mut ids, _, error) = scan_ids(conn, &t, scan, &ScanArgs::default());
+    ids.sort_unstable();
+    assert!(error.is_none(), "{:?}", error);
+    conn.free_scan(scan).expect("free the scan");
+    ids
+  };
+
+  let mut found = 0;
+  for column in ["f5", "f33", "f40", "f64"] {
+    let id = t.def.field_id(column).expect("the column");
+    // Each row's value is a mask in turn, but row 5's NULL.
+    for (mask_id, mask) in &rows {
+      if *mask_id == 5 {
+        continue;
+      }
+      let m = format!(
+        "(SELECT {} + 0 FROM {}.bit_api WHERE id = {})",
+        column, IC_IT_DB, mask_id
+      );
+      for (test, sql) in tests {
+        let condition = sql.replace("{c}", column).replace("{m}", &m);
+        let expect = bit_sql(&condition);
+        // Row 5's NULL is found by none of them.
+        assert!(!expect.contains(&5), "{}", condition);
+        found += expect.len();
+        let said = format!("{} {:?} mask of row {}", column, test, mask_id);
+        // By an instruction that jumps to the ACCEPT.
+        let mut b = InstructionBuilder::new(&t.def);
+        let yes = b.label();
+        b.jump_if_bits(test, id, &t.rec, mask, yes);
+        b.refuse();
+        b.place(yes);
+        b.accept();
+        let filter = b.finish().expect("the filter");
+        assert_eq!(scan_with(&mut conn, &filter), expect, "{}", said);
+        // As a condition; and NOT of it finds the other rows that
+        // have a value.
+        for not in [false, true] {
+          let mut b = ProgramBuilder::new(&t.def);
+          let c = b.column(id);
+          let k = b.constant(&t.rec, mask, id);
+          let mut top = b.bit_test(test, c, k);
+          if not {
+            top = b.not(top);
+          }
+          let filter = b.finish(Some(top)).expect("the filter");
+          let mut wanted = expect.clone();
+          if not {
+            wanted = Vec::new();
+            for other in [1i64, 2, 3, 4, 6, 7] {
+              if !expect.contains(&other) {
+                wanted.push(other);
+              }
+            }
+          }
+          assert_eq!(scan_with(&mut conn, &filter), wanted, "{}", said);
+        }
+      }
+    }
+  }
+  // 4 columns, 6 masks, 6 rows with values: each is found by 2 of the
+  // 4 tests.
+  assert_eq!(found, 4 * 6 * 6 * 2);
+  assert_eq!(bit_sql("(f5 & b'00101') = b'00101'"), [1, 2, 4]);
+
+  // With another term, and with a NULL told apart: any bit of row 3's
+  // f40, its highest, or a NULL f40; and of those, val above 2.
+  let f40 = t.def.field_id("f40").expect("f40");
+  let val = t.def.field_id("val").expect("val");
+  let top_bit = &rows[2].1;
+  let mut b = ProgramBuilder::new(&t.def);
+  let c = b.column(f40);
+  let k = b.constant(&t.rec, top_bit, f40);
+  let any = b.bit_test(BitTest::AnySet, c, k);
+  let none = b.is_null(c);
+  let either = b.or(any, none);
+  let v = b.column(val);
+  let two = b.integer(2);
+  let above = b.compare(Cmp::Gt, v, two);
+  let top = b.and(either, above);
+  let filter = b.finish(Some(top)).expect("the filter");
+  assert_eq!(scan_with(&mut conn, &filter), [3, 4, 5]);
+  let mut b = InstructionBuilder::new(&t.def);
+  let yes = b.label();
+  let no = b.label();
+  b.jump_if_column_null(f40, yes);
+  b.jump_if_bits(BitTest::NoneSet, f40, &t.rec, top_bit, no);
+  b.place(yes);
+  b.read_column(0, val);
+  b.jump_if_integer(Cmp::Le, 0, 2, no);
+  b.accept();
+  b.place(no);
+  b.refuse();
+  let filter = b.finish().expect("the filter");
+  assert_eq!(scan_with(&mut conn, &filter), [3, 4, 5]);
 }
 
 // ---- AUTO_INCREMENT (phase 9.2a) ----
@@ -14272,4 +17553,2132 @@ fn dict_a_description_in_fragments_is_bound_inside_a_callback() {
   let wide = conn.table_bind(IC_IT_DB, "wide").expect("bind again");
   assert_eq!(wide.num_fields(), IC_IT_WIDE_COLUMNS + 1);
   assert_eq!(conn.unexpected(), 0);
+}
+
+// ---- a fragment's last row (phase 11.15) ----
+
+/// The rows of each `last_` table.
+const IC_IT_LAST_ROWS: i64 = 200;
+
+/// Make and fill the `last_one` table, of one partition, and the
+/// `last_many` table, of as many as the cluster gives it: ids 1 to 200,
+/// val the id modulo 7, and w the id above 100 and NULL up to it.
+fn fill_last() -> Option<()> {
+  let mut values = String::new();
+  let mut id: i64 = 1;
+  while id <= IC_IT_LAST_ROWS {
+    let w = if id > 100 {
+      id.to_string()
+    } else {
+      "NULL".to_string()
+    };
+    if id > 1 {
+      values.push(',');
+    }
+    values.push_str(&format!("({}, {}, {})", id, id % 7, w));
+    id += 1;
+  }
+  mysql(&format!(
+    "CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.last_one;
+     DROP TABLE IF EXISTS {db}.last_many;
+     CREATE TABLE {db}.last_one (
+       id INT NOT NULL PRIMARY KEY, val INT, w INT
+     ) ENGINE=NDB PARTITION BY KEY (id) PARTITIONS 1;
+     CREATE TABLE {db}.last_many (
+       id INT NOT NULL PRIMARY KEY, val INT, w INT
+     ) ENGINE=NDB;
+     INSERT INTO {db}.last_one VALUES {values};
+     INSERT INTO {db}.last_many VALUES {values};",
+    db = IC_IT_DB,
+    values = values
+  ))?;
+  Some(())
+}
+
+/// The partitions MySQL counts in `table`.
+fn last_partitions(table: &str) -> usize {
+  let text = mysql(&format!(
+    "SELECT COUNT(*) FROM information_schema.partitions
+     WHERE table_schema = '{}' AND table_name = '{}'",
+    IC_IT_DB, table
+  ))
+  .expect("the partitions");
+  text.trim().parse().expect("a count")
+}
+
+/// The ids a scan of the primary key's ordered index finds under
+/// `filter`, in the index's order.
+fn last_ordered(
+  conn: &mut ApidConnection,
+  t: &Table,
+  table: &str,
+  filter: &Arc<Program>,
+) -> Vec<i64> {
+  let primary = conn
+    .index_bind(IC_IT_DB, "PRIMARY", table)
+    .expect("bind the primary key's ordered index");
+  let id_rec = record_over(t, &["id"]);
+  let scan = conn
+    .create_index_scan(&primary, &id_rec, &t.rec)
+    .expect("create the index scan");
+  conn
+    .set_scan_program(scan, Some(filter))
+    .expect("the filter");
+  let args = ScanArgs {
+    ordered: true,
+    ..ScanArgs::default()
+  };
+  conn.start_scan(scan, &args).expect("start the scan");
+  let mut ids: Vec<i64> = Vec::new();
+  while conn.next_row(scan).expect("a row") {
+    ids.push(t.get(conn.scan_row(scan), "id").parse().expect("an id"));
+  }
+  conn.free_scan(scan).expect("free the scan");
+  ids
+}
+
+/// An instruction program that passes each row, as its fragment's last
+/// where its id is `from` or above.
+fn last_steps(t: &Table, from: i64) -> Arc<Program> {
+  let id = t.def.field_id("id").expect("id");
+  let mut b = InstructionBuilder::new(&t.def);
+  let last = b.label();
+  b.read_column(0, id);
+  b.set_integer(1, from);
+  b.jump_if(Cmp::Ge, 0, 1, last);
+  b.accept();
+  b.place(last);
+  b.accept_last();
+  b.finish().expect("the program")
+}
+
+/// A program of conditions: rows whose val is not 3, to stop after one
+/// whose id is `from` or above.
+fn last_conds(t: &Table, from: i64) -> Arc<Program> {
+  let id = t.def.field_id("id").expect("id");
+  let val = t.def.field_id("val").expect("val");
+  let mut b = ProgramBuilder::new(&t.def);
+  let v = b.column(val);
+  let three = b.integer(3);
+  let top = b.compare(Cmp::Ne, v, three);
+  let i = b.column(id);
+  let k = b.integer(from);
+  let stop = b.compare(Cmp::Ge, i, k);
+  b.stop_after(stop);
+  b.finish(Some(top)).expect("the program")
+}
+
+#[test]
+fn last_a_scan_stops_in_a_fragment_after_the_row_that_says_so() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_last().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  for table in ["last_one", "last_many"] {
+    let t = bind(&mut conn, table);
+    let partitions = last_partitions(table);
+    if table == "last_one" {
+      assert_eq!(partitions, 1);
+    }
+
+    // A scan of the table, in whatever order each fragment has its
+    // rows: of the 51 rows from 150 on, each fragment returns the
+    // first it meets and no row after it.
+    // The continuous scan does not take such a program: RonDB 26.10
+    // aborts the data node on it (chapter 05 §9.4).
+    for (lock, is_continuous) in [
+      (ScanLock::Committed, false),
+      (ScanLock::Committed, true),
+      (ScanLock::Shared, false),
+      (ScanLock::Exclusive, false),
+    ] {
+      for by_conds in [false, true] {
+        let filter = if by_conds {
+          last_conds(&t, 150)
+        } else {
+          last_steps(&t, 150)
+        };
+        let said = format!(
+          "{} {:?} continuous {} conds {}",
+          table, lock, is_continuous, by_conds
+        );
+        let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+        conn
+          .set_scan_program(scan, Some(&filter))
+          .expect("the filter");
+        let args = ScanArgs {
+          lock,
+          batch_rows: 7,
+          continuous: is_continuous,
+          timeout_ms: IC_IT_SCAN_WAIT_MS as u32,
+          ..ScanArgs::default()
+        };
+        if is_continuous {
+          let e = conn.start_scan(scan, &args).expect_err("refused");
+          assert_eq!(e.code, err::IC_ERROR_NOT_SUPPORTED, "{}", said);
+          conn.free_scan(scan).expect("free the scan");
+          continue;
+        }
+        let (ids, _, error) = scan_ids(&mut conn, &t, scan, &args);
+        assert!(error.is_none(), "{}: {:?}", said, error);
+        conn.free_scan(scan).expect("free the scan");
+        let mut lasts = 0;
+        for &id in &ids {
+          assert!((1..=IC_IT_LAST_ROWS).contains(&id), "{}", said);
+          if by_conds {
+            assert_ne!(id % 7, 3, "{}: id {}", said, id);
+          }
+          if id >= 150 {
+            lasts += 1;
+          }
+        }
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), ids.len(), "{}: a row twice", said);
+        assert!(lasts >= 1, "{}: {:?}", said, ids);
+        assert!(lasts <= partitions, "{}: {} lasts", said, lasts);
+        if partitions == 1 {
+          // The one fragment's last row is the scan's.
+          assert!(ids[ids.len() - 1] >= 150, "{}: {:?}", said, ids);
+        }
+      }
+    }
+
+    // In the order of the ids: every id below 10, then each fragment's
+    // first from 10 on.
+    let ids = last_ordered(&mut conn, &t, table, &last_steps(&t, 10));
+    assert_eq!(ids[..9], [1, 2, 3, 4, 5, 6, 7, 8, 9], "{}", table);
+    assert!(ids.len() >= 10 && ids.len() <= 9 + partitions, "{:?}", ids);
+    if partitions == 1 {
+      assert_eq!(ids[9], 10);
+    }
+    // Ids 3 and 10 have val 3 and do not pass, so 10 stops nothing: the
+    // condition to stop is tested on the rows that pass.
+    let ids = last_ordered(&mut conn, &t, table, &last_conds(&t, 10));
+    assert_eq!(ids[..8], [1, 2, 4, 5, 6, 7, 8, 9], "{}", table);
+    assert!(ids.len() >= 9 && ids.len() <= 8 + partitions, "{:?}", ids);
+    if partitions == 1 {
+      assert_eq!(ids[8], 11);
+    }
+    // w is NULL up to id 100: a condition that is unknown stops
+    // nothing, and the first w above 0 does.
+    let w = t.def.field_id("w").expect("w");
+    let mut b = ProgramBuilder::new(&t.def);
+    let c = b.column(w);
+    let zero = b.integer(0);
+    let stop = b.compare(Cmp::Gt, c, zero);
+    b.stop_after(stop);
+    let filter = b.finish(None).expect("the program");
+    let ids = last_ordered(&mut conn, &t, table, &filter);
+    let mut id: i64 = 1;
+    while id <= 100 {
+      assert_eq!(ids[id as usize - 1], id, "{}", table);
+      id += 1;
+    }
+    assert!(
+      ids.len() >= 101 && ids.len() <= 100 + partitions,
+      "{:?}",
+      ids
+    );
+    if partitions == 1 {
+      assert_eq!(ids[100], 101);
+    }
+    // A condition never true stops nothing.
+    let ids = last_ordered(&mut conn, &t, table, &last_steps(&t, 1000));
+    assert_eq!(ids.len() as i64, IC_IT_LAST_ROWS, "{}", table);
+  }
+  assert_eq!(conn.unexpected(), 0);
+}
+
+#[test]
+fn last_a_key_operation_takes_a_last_row_as_any_other() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_last().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "last_many");
+  let val = t.def.field_id("val").expect("val");
+
+  // A read whose program ends with the last row's end reads its row.
+  let filter = last_steps(&t, 1);
+  let reader = conn.create_query(&t.def, &t.rec, &t.rec).expect("a query");
+  let query = conn.query_mut(reader).expect("the query");
+  query.set_program(Some(&filter)).expect("the filter");
+  t.put(query.key_row_mut(), "id", "5");
+  let tid = conn
+    .start_transaction(TransactionHint::Any, Some(&t.def))
+    .expect("a transaction");
+  let read = ReadKeyArgs {
+    kind: ReadKind::Locked,
+    abort_option: AbortOption::AbortOnError,
+    ..ReadKeyArgs::default()
+  };
+  conn.read_key(reader, tid, &read).expect("the read");
+  conn.commit_transaction(tid).expect("commit");
+  assert_eq!(finish(&mut conn, tid), CommitState::Committed);
+  let query = conn.query(reader).expect("the query");
+  assert!(query.error().is_none(), "{:?}", query.error());
+  assert_eq!(t.get(query.attr_row(), "val"), "5");
+  conn.close_transaction(tid).expect("close");
+
+  // A condition to stop is a scan's alone: one that would fail, a
+  // division by input 0, which is 0, is not worked out for a key read.
+  let mut b = ProgramBuilder::new(&t.def);
+  let v = b.column(val);
+  let by = b.input(0);
+  let part = b.divide(v, by);
+  let zero = b.integer(0);
+  let stop = b.compare(Cmp::Gt, part, zero);
+  b.stop_after(stop);
+  let divides = b.finish(None).expect("the program");
+  let query = conn.query_mut(reader).expect("the query");
+  query.set_program(Some(&divides)).expect("the program");
+  let tid = conn
+    .start_transaction(TransactionHint::Any, Some(&t.def))
+    .expect("a transaction");
+  conn.read_key(reader, tid, &read).expect("the read");
+  conn.commit_transaction(tid).expect("commit");
+  assert_eq!(finish(&mut conn, tid), CommitState::Committed);
+  let query = conn.query(reader).expect("the query");
+  assert!(query.error().is_none(), "{:?}", query.error());
+  assert_eq!(t.get(query.attr_row(), "val"), "5");
+  conn.close_transaction(tid).expect("close");
+  // A scan does work it out, and fails on it (887).
+  let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+  conn
+    .set_scan_program(scan, Some(&divides))
+    .expect("the program");
+  let (_, _, error) = scan_ids(&mut conn, &t, scan, &ScanArgs::default());
+  assert_eq!(error.map(|e| e.code), Some(887));
+  conn.free_scan(scan).expect("free the scan");
+
+  // An update whose program says where a scan would stop writes its
+  // column all the same: val = val + 10 on row 5, whose val is 5.
+  let mut b = ProgramBuilder::new(&t.def);
+  let v = b.column(val);
+  let ten = b.integer(10);
+  let sum = b.add(v, ten);
+  b.assign(val, sum);
+  let zero = b.integer(0);
+  let stop = b.compare(Cmp::Gt, v, zero);
+  b.stop_after(stop);
+  let program = b.finish(None).expect("the program");
+  let key_rec = record_over(&t, &["id"]);
+  let qid = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+  let query = conn.query_mut(qid).expect("the query");
+  query.set_program(Some(&program)).expect("the program");
+  text_row::put_value(&key_rec, 0, "5", query.key_row_mut()).expect("id");
+  let update = WriteKeyArgs {
+    kind: WriteKind::Update,
+    ..WriteKeyArgs::default()
+  };
+  let tid = conn
+    .start_transaction(TransactionHint::Any, Some(&t.def))
+    .expect("a transaction");
+  conn
+    .write_key(qid, tid, &update)
+    .expect("define the update");
+  conn.commit_transaction(tid).expect("commit");
+  assert_eq!(finish(&mut conn, tid), CommitState::Committed);
+  conn.close_transaction(tid).expect("close");
+  let query = conn.query(qid).expect("the query");
+  assert!(query.error().is_none(), "{:?}", query.error());
+  let seen = mysql(&format!(
+    "SELECT val FROM {}.last_many WHERE id = 5",
+    IC_IT_DB
+  ))
+  .expect("the value");
+  assert_eq!(seen.trim(), "15");
+  assert_eq!(conn.unexpected(), 0);
+}
+
+// ---- a program's outputs (phase 11.16) ----
+
+/// Make and fill the `out_api` table: ids 1 to 20, val ten times the
+/// id, and w the id but NULL in row 5.
+fn fill_out() -> Option<()> {
+  let mut values = String::new();
+  let mut id: i64 = 1;
+  while id <= 20 {
+    let w = if id == 5 {
+      "NULL".to_string()
+    } else {
+      id.to_string()
+    };
+    if id > 1 {
+      values.push(',');
+    }
+    values.push_str(&format!("({}, {}, {})", id, id * 10, w));
+    id += 1;
+  }
+  mysql(&format!(
+    "CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.out_api;
+     CREATE TABLE {db}.out_api (
+       id INT NOT NULL PRIMARY KEY, val INT, w INT
+     ) ENGINE=NDB;
+     INSERT INTO {db}.out_api VALUES {values};",
+    db = IC_IT_DB,
+    values = values
+  ))?;
+  Some(())
+}
+
+/// Run `program` on row `id` of `out_api` as a key operation of `kind`,
+/// none for a read, with input 0 `input`: the state the transaction
+/// ended in, the query, and the first error of the two.
+fn out_run(
+  conn: &mut ApidConnection,
+  t: &Table,
+  program: &Arc<Program>,
+  kind: Option<WriteKind>,
+  id: i64,
+  input: i64,
+) -> (CommitState, QueryId, Option<i32>) {
+  let key_rec = record_over(t, &["id"]);
+  let qid = match kind {
+    Some(_) => conn.create_query(&t.def, &key_rec, &key_rec),
+    None => conn.create_query(&t.def, &t.rec, &t.rec),
+  }
+  .expect("a query");
+  let query = conn.query_mut(qid).expect("the query");
+  query.set_program(Some(program)).expect("the program");
+  if program.inputs() != 0 {
+    query.set_input(0, input).expect("the input");
+  }
+  match kind {
+    Some(_) => {
+      text_row::put_value(&key_rec, 0, &id.to_string(), query.key_row_mut())
+        .expect("id");
+    }
+    None => t.put(query.key_row_mut(), "id", &id.to_string()),
+  }
+  let tid = conn
+    .start_transaction(TransactionHint::Any, Some(&t.def))
+    .expect("a transaction");
+  match kind {
+    Some(kind) => {
+      let args = WriteKeyArgs {
+        kind,
+        ..WriteKeyArgs::default()
+      };
+      conn.write_key(qid, tid, &args).expect("define the write");
+    }
+    None => {
+      let args = ReadKeyArgs {
+        kind: ReadKind::Locked,
+        abort_option: AbortOption::AbortOnError,
+        ..ReadKeyArgs::default()
+      };
+      conn.read_key(qid, tid, &args).expect("define the read");
+    }
+  }
+  conn.commit_transaction(tid).expect("commit");
+  let state = finish(conn, tid);
+  let mut error: Option<i32> = None;
+  if let Some(e) = conn.query(qid).expect("the query").error() {
+    error = Some(e.code);
+  }
+  if error.is_none() {
+    if let Some(e) = conn.transaction(tid).expect("the transaction").error() {
+      error = Some(e.code);
+    }
+  }
+  conn.close_transaction(tid).expect("close");
+  (state, qid, error)
+}
+
+/// The val MySQL has in row `id` of `out_api`, none for no row.
+fn out_val(id: i64) -> Option<i64> {
+  let text = mysql(&format!(
+    "SELECT val FROM {}.out_api WHERE id = {}",
+    IC_IT_DB, id
+  ))
+  .expect("the value");
+  text.trim().parse().ok()
+}
+
+#[test]
+fn out_a_key_operation_reads_back_what_its_program_gave() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_out().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "out_api");
+  let val = t.def.field_id("val").expect("val");
+  let w = t.def.field_id("w").expect("w");
+
+  // A read: output 0 = val, output 3 = val + input 0, output 15 = -5.
+  let mut b = InstructionBuilder::new(&t.def);
+  b.read_column(0, val);
+  b.read_input(1, 0);
+  b.add(2, 0, 1);
+  b.set_integer(3, -5);
+  b.write_output(0, 0);
+  b.write_output(3, 2);
+  b.write_output(15, 3);
+  b.accept();
+  let program = b.finish().expect("the program");
+  assert_eq!(program.outputs(), 0b1000_0000_0000_1001);
+  let (state, qid, error) = out_run(&mut conn, &t, &program, None, 3, 7);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  let query = conn.query(qid).expect("the query");
+  assert_eq!(query.output(0), Some(30));
+  assert_eq!(query.output(3), Some(37));
+  assert_eq!(query.output(15), Some(-5));
+  assert_eq!(query.output(1), None);
+  assert_eq!(query.output(16), None);
+  // The row is read as without them.
+  assert_eq!(t.get(query.attr_row(), "val"), "30");
+  assert_eq!(t.get(query.attr_row(), "w"), "3");
+  // The query run again on another row has that row's.
+  let (_, qid, error) = out_run(&mut conn, &t, &program, None, 9, -100);
+  assert!(error.is_none(), "{:?}", error);
+  let query = conn.query(qid).expect("the query");
+  assert_eq!(query.output(0), Some(90));
+  assert_eq!(query.output(3), Some(-10));
+
+  // By conditions, on a read: where val > 20, output 2 = val * 2 and
+  // output 1 = input 0. A row that does not pass gives none.
+  let mut b = ProgramBuilder::new(&t.def);
+  let v = b.column(val);
+  let twenty = b.integer(20);
+  let top = b.compare(Cmp::Gt, v, twenty);
+  let two = b.integer(2);
+  let twice = b.multiply(v, two);
+  let given = b.input(0);
+  b.output(2, twice);
+  b.output(1, given);
+  let program = b.finish(Some(top)).expect("the program");
+  assert_eq!(program.outputs(), 0b110);
+  let (state, qid, error) = out_run(&mut conn, &t, &program, None, 4, 11);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  let query = conn.query(qid).expect("the query");
+  assert_eq!(query.output(2), Some(80));
+  assert_eq!(query.output(1), Some(11));
+  assert_eq!(query.output(0), None);
+  let (state, qid, error) = out_run(&mut conn, &t, &program, None, 2, 11);
+  assert_eq!(state, CommitState::RolledBack);
+  assert_eq!(error, Some(7500));
+  assert_eq!(conn.query(qid).expect("the query").output(2), None);
+
+  // An update: the output is the val the row had, and the update is
+  // made; with a column read after, both come back.
+  let mut b = ProgramBuilder::new(&t.def);
+  let v = b.column(val);
+  let one = b.integer(1);
+  let sum = b.add(v, one);
+  b.assign(val, sum);
+  b.output(0, v);
+  let program = b.finish(None).expect("the program");
+  let update = Some(WriteKind::Update);
+  let (state, qid, error) = out_run(&mut conn, &t, &program, update, 6, 0);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert_eq!(conn.query(qid).expect("the query").output(0), Some(60));
+  assert_eq!(out_val(6), Some(61));
+  let key_rec = record_over(&t, &["id"]);
+  let after_rec = record_over(&t, &["val"]);
+  let qid = conn
+    .create_query(&t.def, &key_rec, &key_rec)
+    .expect("a query");
+  let query = conn.query_mut(qid).expect("the query");
+  query.set_program(Some(&program)).expect("the program");
+  query
+    .set_reads_after(Some(&after_rec))
+    .expect("reads after");
+  text_row::put_value(&key_rec, 0, "6", query.key_row_mut()).expect("id");
+  let tid = conn
+    .start_transaction(TransactionHint::Any, Some(&t.def))
+    .expect("a transaction");
+  let args = WriteKeyArgs {
+    kind: WriteKind::Update,
+    ..WriteKeyArgs::default()
+  };
+  conn.write_key(qid, tid, &args).expect("define the update");
+  conn.commit_transaction(tid).expect("commit");
+  assert_eq!(finish(&mut conn, tid), CommitState::Committed);
+  conn.close_transaction(tid).expect("close");
+  let query = conn.query(qid).expect("the query");
+  assert!(query.error().is_none(), "{:?}", query.error());
+  assert_eq!(query.output(0), Some(61));
+  assert_eq!(text_row::value_text(&after_rec, 0, query.after_row()), "62");
+  assert_eq!(out_val(6), Some(62));
+
+  // A delete: the row goes, and what it held comes back.
+  let mut b = InstructionBuilder::new(&t.def);
+  b.read_column(0, val);
+  b.write_output(7, 0);
+  b.accept();
+  let program = b.finish().expect("the program");
+  let delete = Some(WriteKind::Delete);
+  let (state, qid, error) = out_run(&mut conn, &t, &program, delete, 7, 0);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert_eq!(conn.query(qid).expect("the query").output(7), Some(70));
+  assert_eq!(out_val(7), None);
+
+  // An output not written on the way taken fails the operation (946):
+  // row 5's w is NULL, and the jump goes past the write.
+  let mut b = InstructionBuilder::new(&t.def);
+  let end = b.label();
+  b.read_column(0, w);
+  b.jump_if_null(0, end);
+  b.write_output(0, 0);
+  b.place(end);
+  b.accept();
+  let program = b.finish().expect("the program");
+  let (_, qid, error) = out_run(&mut conn, &t, &program, None, 8, 0);
+  assert!(error.is_none(), "{:?}", error);
+  assert_eq!(conn.query(qid).expect("the query").output(0), Some(8));
+  let (state, qid, error) = out_run(&mut conn, &t, &program, None, 5, 0);
+  assert_eq!(state, CommitState::RolledBack);
+  assert_eq!(error, Some(946));
+  assert_eq!(conn.query(qid).expect("the query").output(0), None);
+  // A NULL is no output (878).
+  let mut b = InstructionBuilder::new(&t.def);
+  b.read_column(0, w);
+  b.write_output(0, 0);
+  b.accept();
+  let program = b.finish().expect("the program");
+  let (state, _, error) = out_run(&mut conn, &t, &program, None, 5, 0);
+  assert_eq!(state, CommitState::RolledBack);
+  assert_eq!(error, Some(878));
+  assert_eq!(conn.unexpected(), 0);
+}
+
+/// A program of conditions for `out_api`: the rows whose val is above
+/// 50, output 0 three times the val and output 4 the id less input 0.
+fn out_conds(t: &Table) -> Arc<Program> {
+  let id = t.def.field_id("id").expect("id");
+  let val = t.def.field_id("val").expect("val");
+  let mut b = ProgramBuilder::new(&t.def);
+  let v = b.column(val);
+  let fifty = b.integer(50);
+  let top = b.compare(Cmp::Gt, v, fifty);
+  let three = b.integer(3);
+  let thrice = b.multiply(v, three);
+  let i = b.column(id);
+  let given = b.input(0);
+  let less = b.subtract(i, given);
+  b.output(0, thrice);
+  b.output(4, less);
+  b.finish(Some(top)).expect("the program")
+}
+
+/// What `out_conds` gives for row `id` with input 0 `input`, and none
+/// of an output it does not write.
+fn out_check(id: i64, input: i64, outputs: [Option<i64>; 3], said: &str) {
+  assert!((6..=20).contains(&id), "{}: id {}", said, id);
+  assert_eq!(outputs[0], Some(id * 30), "{}: id {}", said, id);
+  assert_eq!(outputs[1], Some(id - input), "{}: id {}", said, id);
+  assert_eq!(outputs[2], None, "{}: id {}", said, id);
+}
+
+#[test]
+fn out_a_scan_reads_back_what_its_program_gave_for_each_row() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_out().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "out_api");
+  let program = out_conds(&t);
+  assert_eq!(program.outputs(), 0b1_0001);
+
+  // A scan of the table, in batches of 3 rows, so that outputs come in
+  // many batches; and before a row is read there are none.
+  let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+  conn
+    .set_scan_program(scan, Some(&program))
+    .expect("the program");
+  conn.set_scan_input(scan, 0, 100).expect("the input");
+  let args = ScanArgs {
+    batch_rows: 3,
+    ..ScanArgs::default()
+  };
+  conn.start_scan(scan, &args).expect("start the scan");
+  assert_eq!(conn.scan_output(scan, 0), None);
+  let mut ids: Vec<i64> = Vec::new();
+  while conn.next_row(scan).expect("a row") {
+    let id: i64 = t.get(conn.scan_row(scan), "id").parse().expect("an id");
+    let outputs = [
+      conn.scan_output(scan, 0),
+      conn.scan_output(scan, 4),
+      conn.scan_output(scan, 1),
+    ];
+    out_check(id, 100, outputs, "table scan");
+    ids.push(id);
+  }
+  ids.sort_unstable();
+  let expect: Vec<i64> = (6..=20).collect();
+  assert_eq!(ids, expect);
+  // A run without the program has no outputs.
+  conn.set_scan_program(scan, None).expect("no program");
+  conn.start_scan(scan, &args).expect("start the scan");
+  let mut rows = 0;
+  while conn.next_row(scan).expect("a row") {
+    assert_eq!(conn.scan_output(scan, 0), None);
+    rows += 1;
+  }
+  assert_eq!(rows, 20);
+  conn.free_scan(scan).expect("free the scan");
+
+  // The primary key's ordered index, merged in order: each row's
+  // outputs are its own. Then two ranges with their numbers, which
+  // come in each row beside the outputs.
+  let primary = conn
+    .index_bind(IC_IT_DB, "PRIMARY", "out_api")
+    .expect("bind the primary key's ordered index");
+  let id_rec = record_over(&t, &["id"]);
+  let scan = conn
+    .create_index_scan(&primary, &id_rec, &t.rec)
+    .expect("create the index scan");
+  conn
+    .set_scan_program(scan, Some(&program))
+    .expect("the program");
+  conn.set_scan_input(scan, 0, -7).expect("the input");
+  let ordered = ScanArgs {
+    ordered: true,
+    batch_rows: 2,
+    ..ScanArgs::default()
+  };
+  conn.start_scan(scan, &ordered).expect("start the scan");
+  let mut ids: Vec<i64> = Vec::new();
+  while conn.next_row(scan).expect("a row") {
+    let id: i64 = t.get(conn.scan_row(scan), "id").parse().expect("an id");
+    let outputs = [
+      conn.scan_output(scan, 0),
+      conn.scan_output(scan, 4),
+      conn.scan_output(scan, 15),
+    ];
+    out_check(id, -7, outputs, "ordered");
+    ids.push(id);
+  }
+  assert_eq!(ids, expect);
+  for unordered in [false, true] {
+    let ranges: [(u32, &str, &str); 2] = [(2, "4", "8"), (9, "15", "17")];
+    for (range_no, low, high) in ranges {
+      let low = bound_row(&t, &id_rec, &["id"], &[Some(low)]);
+      let high = bound_row(&t, &id_rec, &["id"], &[Some(high)]);
+      let range = ScanRange {
+        range_no,
+        ..ab(1, true, 1, true)
+      };
+      conn
+        .add_scan_range(scan, &range, &low, &high)
+        .expect("add a range");
+    }
+    let args = ScanArgs {
+      ordered: !unordered,
+      batch_rows: 2,
+      ..ScanArgs::default()
+    };
+    conn.start_scan(scan, &args).expect("start the scan");
+    let mut found: Vec<(u32, i64)> = Vec::new();
+    while conn.next_row(scan).expect("a row") {
+      let id: i64 = t.get(conn.scan_row(scan), "id").parse().expect("an id");
+      let outputs = [
+        conn.scan_output(scan, 0),
+        conn.scan_output(scan, 4),
+        conn.scan_output(scan, 2),
+      ];
+      out_check(id, -7, outputs, "ranges");
+      found.push((conn.scan_range_no(scan), id));
+    }
+    found.sort_unstable();
+    let ranged = [(2, 6), (2, 7), (2, 8), (9, 15), (9, 16), (9, 17)];
+    assert_eq!(found, ranged, "unordered {}", unordered);
+  }
+  conn.free_scan(scan).expect("free the scan");
+
+  // A row for which an output is not written ends the scan (946): row
+  // 5's w is NULL, and the jump goes past the write.
+  let w = t.def.field_id("w").expect("w");
+  let mut b = InstructionBuilder::new(&t.def);
+  let end = b.label();
+  b.read_column(0, w);
+  b.jump_if_null(0, end);
+  b.write_output(0, 0);
+  b.place(end);
+  b.accept();
+  let unwritten = b.finish().expect("the program");
+  let scan = conn.create_scan(&t.def, &t.rec).expect("a scan");
+  conn
+    .set_scan_program(scan, Some(&unwritten))
+    .expect("the program");
+  let (_, _, error) = scan_ids(&mut conn, &t, scan, &ScanArgs::default());
+  assert_eq!(error.map(|e| e.code), Some(946));
+  conn.free_scan(scan).expect("free the scan");
+  assert_eq!(conn.unexpected(), 0);
+
+  // Through an executor: a reader, unordered, in order and continuous,
+  // and key operations.
+  let executor = executor_with(&cluster, 64, 256);
+  let mut submitter = executor.submitter();
+  let te = bind_through(&submitter, "out_api");
+  let table_shape = ScanShape::new(&te.def, &te.rec)
+    .expect("a shape")
+    .with_program(&program)
+    .expect("with the program");
+  let index = submitter
+    .index_bind(IC_IT_DB, "PRIMARY", "out_api")
+    .expect("bind the index");
+  let te_id = record_over(&te, &["id"]);
+  let index_shape = ScanShape::new_index(&index, &te_id, &te.rec)
+    .expect("an index shape")
+    .with_program(&program)
+    .expect("with the program");
+  let runs: [(&Arc<ScanShape>, bool, bool); 3] = [
+    (&table_shape, false, false),
+    (&table_shape, false, true),
+    (&index_shape, true, false),
+  ];
+  for (shape, is_ordered, is_continuous) in runs {
+    let said = format!("reader {} {}", is_ordered, is_continuous);
+    let mut reader = ScanReader::new(shape);
+    reader.set_input(0, 3).expect("the input");
+    let args = ScanArgs {
+      ordered: is_ordered,
+      continuous: is_continuous,
+      batch_rows: 2,
+      ..ScanArgs::default()
+    };
+    submitter.scan(&mut reader, &args).expect("submit the scan");
+    assert_eq!(reader.output(0), None);
+    let mut ids: Vec<i64> = Vec::new();
+    while reader.next_row().expect("a row") {
+      let id: i64 = te.get(reader.row(), "id").parse().expect("an id");
+      let outputs = [reader.output(0), reader.output(4), reader.output(3)];
+      out_check(id, 3, outputs, &said);
+      ids.push(id);
+    }
+    if !is_ordered {
+      ids.sort_unstable();
+    }
+    assert_eq!(ids, expect, "{}", said);
+  }
+  let key_shape = OpShape::new(&te.def, &te.rec, &te.rec)
+    .expect("a shape")
+    .with_program(&program)
+    .expect("with the program");
+  let mut request = Request::new();
+  for id in [9i64, 2, 14] {
+    let mut op = KeyOp::read(&key_shape, ReadKind::Committed);
+    op.set_abort_option(AbortOption::IgnoreError);
+    op.set_input(0, 1).expect("the input");
+    te.put(op.key_row_mut(), "id", &id.to_string());
+    assert_eq!(op.output(0), None);
+    request.push(op);
+  }
+  submitter.execute(&mut request).expect("run the request");
+  let ops = request.ops();
+  assert!(ops[0].error().is_none(), "{:?}", ops[0].error());
+  assert_eq!(ops[0].output(0), Some(270));
+  assert_eq!(ops[0].output(4), Some(8));
+  assert_eq!(ops[0].output(1), None);
+  // Row 2 does not pass: no outputs.
+  assert!(ops[1].error().is_some());
+  assert_eq!(ops[1].output(0), None);
+  assert_eq!(ops[2].output(0), Some(420));
+  assert_eq!(ops[2].output(4), Some(13));
+}
+
+// ---- a program on a write (phase 11.17) ----
+
+/// Make and fill the `wr_api` table: ids 1 to 10, val ten times the
+/// id, n its default 7, and w NULL.
+fn fill_wr() -> Option<()> {
+  let mut values = String::new();
+  let mut id: i64 = 1;
+  while id <= 10 {
+    if id > 1 {
+      values.push(',');
+    }
+    values.push_str(&format!("({}, {})", id, id * 10));
+    id += 1;
+  }
+  mysql(&format!(
+    "CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.wr_api;
+     CREATE TABLE {db}.wr_api (
+       id INT NOT NULL PRIMARY KEY, val INT,
+       n INT NOT NULL DEFAULT 7, w INT
+     ) ENGINE=NDB;
+     INSERT INTO {db}.wr_api (id, val) VALUES {values};",
+    db = IC_IT_DB,
+    values = values
+  ))?;
+  Some(())
+}
+
+/// What a write of `wr_api` is given: the row, the value of w it
+/// writes with the key, input 0, whether its program runs on an insert,
+/// and the columns it reads after.
+struct WrWrite<'a> {
+  id: i64,
+  w: i64,
+  input: i64,
+  on_insert: bool,
+  after: Option<&'a Record>,
+}
+
+/// Run `program` on a write of `wr_api`: the state the transaction
+/// ended in, the query, and the first error of the two.
+fn wr_run(
+  conn: &mut ApidConnection,
+  t: &Table,
+  program: &Arc<Program>,
+  write: &WrWrite<'_>,
+) -> (CommitState, QueryId, Option<i32>) {
+  let key_rec = record_over(t, &["id"]);
+  let attr_rec = record_over(t, &["id", "w"]);
+  let qid = conn
+    .create_query(&t.def, &key_rec, &attr_rec)
+    .expect("a query");
+  let query = conn.query_mut(qid).expect("the query");
+  query.set_program(Some(program)).expect("the program");
+  if program.inputs() != 0 {
+    query.set_input(0, write.input).expect("the input");
+  }
+  if write.after.is_some() {
+    query.set_reads_after(write.after).expect("reads after");
+  }
+  let id = write.id.to_string();
+  text_row::put_value(&key_rec, 0, &id, query.key_row_mut()).expect("id");
+  put_into(t, &attr_rec, query.attr_row_mut(), "id", &id);
+  put_into(
+    t,
+    &attr_rec,
+    query.attr_row_mut(),
+    "w",
+    &write.w.to_string(),
+  );
+  let tid = conn
+    .start_transaction(TransactionHint::Any, Some(&t.def))
+    .expect("a transaction");
+  let args = WriteKeyArgs {
+    kind: WriteKind::Write,
+    program_on_insert: write.on_insert,
+    ..WriteKeyArgs::default()
+  };
+  conn.write_key(qid, tid, &args).expect("define the write");
+  conn.commit_transaction(tid).expect("commit");
+  let state = finish(conn, tid);
+  let mut error: Option<i32> = None;
+  if let Some(e) = conn.query(qid).expect("the query").error() {
+    error = Some(e.code);
+  }
+  if error.is_none() {
+    if let Some(e) = conn.transaction(tid).expect("the transaction").error() {
+      error = Some(e.code);
+    }
+  }
+  conn.close_transaction(tid).expect("close");
+  (state, qid, error)
+}
+
+/// Row `id` of `wr_api` as MySQL has it: val, n and w, or none.
+fn wr_row(id: i64) -> Option<String> {
+  let text = mysql(&format!(
+    "SELECT CONCAT_WS(',', IFNULL(val, 'NULL'), n, IFNULL(w, 'NULL'))
+     FROM {}.wr_api WHERE id = {}",
+    IC_IT_DB, id
+  ))
+  .expect("the row");
+  let text = text.trim();
+  if text.is_empty() {
+    return None;
+  }
+  Some(text.to_string())
+}
+
+/// The counter, an instruction at a time: output 0 the operation's
+/// type and output 1 the row's n; val = input 0 on a row that is new,
+/// and val + input 0 on one that was there.
+fn wr_counter(t: &Table) -> Arc<Program> {
+  let val = t.def.field_id("val").expect("val");
+  let n = t.def.field_id("n").expect("n");
+  let mut b = InstructionBuilder::new(&t.def);
+  let is_new = b.label();
+  b.load_op_type(0);
+  b.write_output(0, 0);
+  b.read_column(4, n);
+  b.write_output(1, 4);
+  b.set_integer(1, IC_OP_TYPE_INSERT);
+  b.read_input(2, 0);
+  b.jump_if(Cmp::Eq, 0, 1, is_new);
+  b.read_column(3, val);
+  b.add(2, 2, 3);
+  b.place(is_new);
+  b.write_column(val, 2);
+  b.accept();
+  b.finish().expect("the program")
+}
+
+#[test]
+fn wr_a_write_runs_its_program_on_a_row_that_is_there() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_wr().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "wr_api");
+  let val = t.def.field_id("val").expect("val");
+  let after_rec = record_over(&t, &["val", "n", "w"]);
+
+  // val = val + input 0, and the write's own value of w after it.
+  let mut b = InstructionBuilder::new(&t.def);
+  b.read_column(0, val);
+  b.read_input(1, 0);
+  b.add(2, 0, 1);
+  b.write_column(val, 2);
+  b.accept();
+  let adds = b.finish().expect("the program");
+  let mut write = WrWrite {
+    id: 1,
+    w: 99,
+    input: 5,
+    on_insert: false,
+    after: None,
+  };
+  let (state, _, error) = wr_run(&mut conn, &t, &adds, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert_eq!(wr_row(1).as_deref(), Some("15,7,99"));
+  // With columns read after, they are as the write left them.
+  write.after = Some(&after_rec);
+  write.w = 98;
+  let (state, qid, error) = wr_run(&mut conn, &t, &adds, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  let query = conn.query(qid).expect("the query");
+  assert_eq!(get_from(&t, &after_rec, query.after_row(), "val"), "20");
+  assert_eq!(get_from(&t, &after_rec, query.after_row(), "n"), "7");
+  assert_eq!(get_from(&t, &after_rec, query.after_row(), "w"), "98");
+  assert_eq!(wr_row(1).as_deref(), Some("20,7,98"));
+
+  // A row that is not there is inserted with the write's values alone:
+  // the program is left out, val has no value, and nothing is read
+  // after.
+  write.id = 50;
+  let (state, qid, error) = wr_run(&mut conn, &t, &adds, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert!(error.is_none(), "{:?}", error);
+  assert_eq!(conn.query(qid).expect("the query").result_len(), 0);
+  assert_eq!(wr_row(50).as_deref(), Some("NULL,7,98"));
+  // So are the outputs of a program that has them.
+  let counter = wr_counter(&t);
+  write.id = 51;
+  let (state, qid, error) = wr_run(&mut conn, &t, &counter, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert!(error.is_none(), "{:?}", error);
+  let query = conn.query(qid).expect("the query");
+  assert_eq!(query.output(0), None);
+  assert_eq!(query.result_len(), 0);
+  assert_eq!(wr_row(51).as_deref(), Some("NULL,7,98"));
+  // The row now there, the same write runs the program: an update.
+  let (state, qid, error) = wr_run(&mut conn, &t, &counter, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  let query = conn.query(qid).expect("the query");
+  assert_eq!(query.output(0), Some(IC_OP_TYPE_UPDATE));
+  assert_eq!(query.output(1), Some(7));
+  // val was NULL, and so is NULL + 5.
+  assert_eq!(get_from(&t, &after_rec, query.after_row(), "val"), "NULL");
+
+  // A program that refuses: the row that is there is left as it was,
+  // and one that is not is inserted, its program never asked.
+  let mut b = InstructionBuilder::new(&t.def);
+  b.refuse_with(6100);
+  let refuses = b.finish().expect("the program");
+  write.after = None;
+  write.id = 4;
+  let (state, _, error) = wr_run(&mut conn, &t, &refuses, &write);
+  assert_eq!(state, CommitState::RolledBack);
+  assert_eq!(error, Some(6100));
+  assert_eq!(wr_row(4).as_deref(), Some("40,7,NULL"));
+  write.id = 52;
+  let (state, _, error) = wr_run(&mut conn, &t, &refuses, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert_eq!(wr_row(52).as_deref(), Some("NULL,7,98"));
+
+  // By conditions: val = val + input 0 where val < 100.
+  let mut b = ProgramBuilder::new(&t.def);
+  let v = b.column(val);
+  let hundred = b.integer(100);
+  let top = b.compare(Cmp::Lt, v, hundred);
+  let given = b.input(0);
+  let sum = b.add(v, given);
+  b.assign(val, sum);
+  let program = b.finish(Some(top)).expect("the program");
+  write.id = 6;
+  write.input = 30;
+  let (state, _, error) = wr_run(&mut conn, &t, &program, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert_eq!(wr_row(6).as_deref(), Some("90,7,98"));
+  let (state, _, error) = wr_run(&mut conn, &t, &program, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert_eq!(wr_row(6).as_deref(), Some("120,7,98"));
+  // 120 is not below 100: refused, as an update would be.
+  let (state, _, error) = wr_run(&mut conn, &t, &program, &write);
+  assert_eq!(state, CommitState::RolledBack);
+  assert_eq!(error, Some(7500));
+  assert_eq!(wr_row(6).as_deref(), Some("120,7,98"));
+  assert_eq!(conn.unexpected(), 0);
+}
+
+#[test]
+fn wr_a_write_runs_its_program_on_the_row_it_inserts_when_asked() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_wr().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "wr_api");
+  let val = t.def.field_id("val").expect("val");
+  let n = t.def.field_id("n").expect("n");
+  let after_rec = record_over(&t, &["val", "n", "w"]);
+  let counter = wr_counter(&t);
+
+  // A new row: the program finds an insert and the row's defaults, and
+  // what it writes is in the row with the write's values.
+  let mut write = WrWrite {
+    id: 60,
+    w: 99,
+    input: 5,
+    on_insert: true,
+    after: Some(&after_rec),
+  };
+  let (state, qid, error) = wr_run(&mut conn, &t, &counter, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  let query = conn.query(qid).expect("the query");
+  assert_eq!(query.output(0), Some(IC_OP_TYPE_INSERT));
+  assert_eq!(query.output(1), Some(7));
+  assert_eq!(get_from(&t, &after_rec, query.after_row(), "val"), "5");
+  assert_eq!(get_from(&t, &after_rec, query.after_row(), "n"), "7");
+  assert_eq!(get_from(&t, &after_rec, query.after_row(), "w"), "99");
+  assert_eq!(wr_row(60).as_deref(), Some("5,7,99"));
+  // The same write again finds the row: an update, which adds.
+  write.input = 8;
+  let (state, qid, error) = wr_run(&mut conn, &t, &counter, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  let query = conn.query(qid).expect("the query");
+  assert_eq!(query.output(0), Some(IC_OP_TYPE_UPDATE));
+  assert_eq!(get_from(&t, &after_rec, query.after_row(), "val"), "13");
+  assert_eq!(wr_row(60).as_deref(), Some("13,7,99"));
+  // And on a row that was there from the start.
+  write.id = 2;
+  write.after = None;
+  let (state, qid, error) = wr_run(&mut conn, &t, &counter, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  let query = conn.query(qid).expect("the query");
+  assert_eq!(query.output(0), Some(IC_OP_TYPE_UPDATE));
+  assert_eq!(wr_row(2).as_deref(), Some("28,7,99"));
+
+  // A column with no default is NULL in a new row: the sum is NULL,
+  // and that is what is written.
+  let mut b = InstructionBuilder::new(&t.def);
+  b.read_column(0, val);
+  b.read_input(1, 0);
+  b.add(2, 0, 1);
+  b.write_column(val, 2);
+  b.accept();
+  let adds = b.finish().expect("the program");
+  write.id = 61;
+  let (state, _, error) = wr_run(&mut conn, &t, &adds, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert_eq!(wr_row(61).as_deref(), Some("NULL,7,99"));
+
+  // A program that refuses an insert: no row is made; where the row is
+  // there it passes.
+  let mut b = InstructionBuilder::new(&t.def);
+  let passes = b.label();
+  b.load_op_type(0);
+  b.set_integer(1, IC_OP_TYPE_UPDATE);
+  b.jump_if(Cmp::Eq, 0, 1, passes);
+  b.refuse_with(6100);
+  b.place(passes);
+  b.accept();
+  let only_update = b.finish().expect("the program");
+  write.id = 62;
+  let (state, _, error) = wr_run(&mut conn, &t, &only_update, &write);
+  assert_eq!(state, CommitState::RolledBack);
+  assert_eq!(error, Some(6100));
+  assert_eq!(wr_row(62), None);
+  write.id = 3;
+  write.w = 42;
+  let (state, _, error) = wr_run(&mut conn, &t, &only_update, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert_eq!(wr_row(3).as_deref(), Some("30,7,42"));
+
+  // By conditions: val = input 0 on an insert, val + input 0 on a row
+  // that was there, and output 0 the row's n.
+  let mut b = ProgramBuilder::new(&t.def);
+  let v = b.column(val);
+  let given = b.input(0);
+  let sum = b.add(v, given);
+  let is_new = b.inserts();
+  let was_there = b.not(is_new);
+  b.assign_if(val, given, is_new);
+  b.assign_if(val, sum, was_there);
+  let default = b.column(n);
+  b.output(0, default);
+  let program = b.finish(None).expect("the program");
+  write.id = 63;
+  write.input = 11;
+  let (state, qid, error) = wr_run(&mut conn, &t, &program, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert_eq!(conn.query(qid).expect("the query").output(0), Some(7));
+  assert_eq!(wr_row(63).as_deref(), Some("11,7,42"));
+  let (state, _, error) = wr_run(&mut conn, &t, &program, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert_eq!(wr_row(63).as_deref(), Some("22,7,42"));
+  // Not asked to run on an insert, it never finds one.
+  write.on_insert = false;
+  let (state, _, error) = wr_run(&mut conn, &t, &program, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert_eq!(wr_row(63).as_deref(), Some("33,7,42"));
+  write.id = 64;
+  let (state, qid, error) = wr_run(&mut conn, &t, &program, &write);
+  assert_eq!(state, CommitState::Committed, "{:?}", error);
+  assert_eq!(conn.query(qid).expect("the query").output(0), None);
+  assert_eq!(wr_row(64).as_deref(), Some("NULL,7,42"));
+
+  // A constant always assigned is written after the program, with the
+  // write's values: n = 55 goes into the row the write makes and into
+  // the one it finds.
+  let mut fifty_five = t.row();
+  t.put(&mut fifty_five, "n", "55");
+  let mut b = ProgramBuilder::new(&t.def);
+  let k = b.constant(&t.rec, &fifty_five, n);
+  b.assign(n, k);
+  let constant = b.finish(None).expect("the program");
+  assert!(!constant.updates().is_empty());
+  write.id = 65;
+  write.on_insert = true;
+  for _ in 0..2 {
+    let (state, _, error) = wr_run(&mut conn, &t, &constant, &write);
+    assert_eq!(state, CommitState::Committed, "{:?}", error);
+    assert_eq!(wr_row(65).as_deref(), Some("NULL,55,42"));
+  }
+  // Where the program is not to run on an insert the constant would go
+  // into the new row all the same, so the write is refused; an update
+  // takes the program.
+  let key_rec = record_over(&t, &["id"]);
+  let attr_rec = record_over(&t, &["id", "w"]);
+  for (kind, taken) in [(WriteKind::Write, false), (WriteKind::Update, true)] {
+    let qid = conn
+      .create_query(&t.def, &key_rec, &attr_rec)
+      .expect("a query");
+    let query = conn.query_mut(qid).expect("the query");
+    query.set_program(Some(&constant)).expect("the program");
+    text_row::put_value(&key_rec, 0, "8", query.key_row_mut()).expect("id");
+    put_into(&t, &attr_rec, query.attr_row_mut(), "id", "8");
+    put_into(&t, &attr_rec, query.attr_row_mut(), "w", "1");
+    let tid = conn
+      .start_transaction(TransactionHint::Any, Some(&t.def))
+      .expect("a transaction");
+    let args = WriteKeyArgs {
+      kind,
+      ..WriteKeyArgs::default()
+    };
+    let defined = conn.write_key(qid, tid, &args);
+    if taken {
+      defined.expect("define the update");
+      conn.commit_transaction(tid).expect("commit");
+      assert_eq!(finish(&mut conn, tid), CommitState::Committed);
+    } else {
+      let e = defined.expect_err("refused");
+      assert_eq!(e.code, err::IC_ERROR_NOT_SUPPORTED);
+      conn.rollback_transaction(tid).expect("roll back");
+      finish(&mut conn, tid);
+    }
+    conn.close_transaction(tid).expect("close");
+  }
+  assert_eq!(wr_row(8).as_deref(), Some("80,55,1"));
+
+  // Only a write with a program can ask for it on an insert.
+  for (kind, has_program) in [
+    (WriteKind::Update, true),
+    (WriteKind::Insert, true),
+    (WriteKind::Delete, true),
+    (WriteKind::Write, false),
+  ] {
+    let qid = conn
+      .create_query(&t.def, &key_rec, &attr_rec)
+      .expect("a query");
+    let query = conn.query_mut(qid).expect("the query");
+    if has_program {
+      query.set_program(Some(&only_update)).expect("the program");
+    }
+    text_row::put_value(&key_rec, 0, "9", query.key_row_mut()).expect("id");
+    put_into(&t, &attr_rec, query.attr_row_mut(), "id", "9");
+    put_into(&t, &attr_rec, query.attr_row_mut(), "w", "1");
+    let tid = conn
+      .start_transaction(TransactionHint::Any, Some(&t.def))
+      .expect("a transaction");
+    let args = WriteKeyArgs {
+      kind,
+      program_on_insert: true,
+      ..WriteKeyArgs::default()
+    };
+    let e = conn.write_key(qid, tid, &args).expect_err("refused");
+    assert_eq!(e.code, err::IC_ERROR_NOT_SUPPORTED, "{:?}", kind);
+    conn.rollback_transaction(tid).expect("roll back");
+    finish(&mut conn, tid);
+    conn.close_transaction(tid).expect("close");
+  }
+  // And an insert takes no program at all.
+  let qid = conn
+    .create_query(&t.def, &key_rec, &attr_rec)
+    .expect("a query");
+  let query = conn.query_mut(qid).expect("the query");
+  query.set_program(Some(&only_update)).expect("the program");
+  let tid = conn
+    .start_transaction(TransactionHint::Any, Some(&t.def))
+    .expect("a transaction");
+  let args = WriteKeyArgs {
+    kind: WriteKind::Insert,
+    ..WriteKeyArgs::default()
+  };
+  let e = conn.write_key(qid, tid, &args).expect_err("refused");
+  assert_eq!(e.code, err::IC_ERROR_NOT_SUPPORTED);
+  conn.rollback_transaction(tid).expect("roll back");
+  finish(&mut conn, tid);
+  conn.close_transaction(tid).expect("close");
+  assert_eq!(wr_row(9).as_deref(), Some("90,7,NULL"));
+  assert_eq!(conn.unexpected(), 0);
+}
+
+#[test]
+fn wr_an_executors_write_runs_its_program_on_an_insert_when_asked() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_wr().is_none() {
+    return;
+  }
+  let executor = executor_with(&cluster, 8, 8);
+  let mut submitter = executor.submitter();
+  let te = bind_through(&submitter, "wr_api");
+  let counter = wr_counter(&te);
+  let key_rec = record_over(&te, &["id"]);
+  let attr_rec = record_over(&te, &["id", "w"]);
+  let shape = OpShape::new(&te.def, &key_rec, &attr_rec)
+    .expect("a shape")
+    .with_program(&counter)
+    .expect("with the program");
+  // Row 7 is there; row 80 is new, once with the program and row 81
+  // without.
+  let mut request = Request::new();
+  for (id, on_insert) in [(7i64, true), (80, true), (81, false)] {
+    let mut op = KeyOp::write(&shape, WriteKind::Write);
+    op.set_program_on_insert(on_insert);
+    op.set_input(0, 4).expect("the input");
+    let id = id.to_string();
+    text_row::put_value(&key_rec, 0, &id, op.key_row_mut()).expect("id");
+    put_into(&te, &attr_rec, op.attr_row_mut(), "id", &id);
+    put_into(&te, &attr_rec, op.attr_row_mut(), "w", "1");
+    request.push(op);
+  }
+  submitter.execute(&mut request).expect("run the request");
+  let ops = request.ops();
+  assert!(ops[0].error().is_none(), "{:?}", ops[0].error());
+  assert_eq!(ops[0].output(0), Some(IC_OP_TYPE_UPDATE));
+  assert!(ops[1].error().is_none(), "{:?}", ops[1].error());
+  assert_eq!(ops[1].output(0), Some(IC_OP_TYPE_INSERT));
+  assert_eq!(ops[1].output(1), Some(7));
+  assert!(ops[2].error().is_none(), "{:?}", ops[2].error());
+  assert_eq!(ops[2].output(0), None);
+  assert_eq!(wr_row(7).as_deref(), Some("74,7,1"));
+  assert_eq!(wr_row(80).as_deref(), Some("4,7,1"));
+  assert_eq!(wr_row(81).as_deref(), Some("NULL,7,1"));
+}
+
+#[test]
+fn refuse_a_check_may_say_6000_and_a_missed_condition_says_7500() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_ref().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "ref_api");
+  let version = t.def.field_id("version").expect("version");
+  let balance = t.def.field_id("balance").expect("balance");
+  let key_rec = record_over(&t, &["id"]);
+  let note_rec = record_over(&t, &["note"]);
+
+  // Unless version = input 0 refuse with 6000, the first code of the
+  // range NDB keeps for applications; the condition balance >= input 1.
+  let mut b = ProgramBuilder::new(&t.def);
+  let has = b.column(version);
+  let read = b.input(0);
+  let same = b.compare(Cmp::Eq, has, read);
+  b.refuse_unless(same, 6000);
+  let held = b.column(balance);
+  let amount = b.input(1);
+  let enough = b.compare(Cmp::Ge, held, amount);
+  let program = b.finish(Some(enough)).expect("the program");
+  assert!(program.own_codes());
+
+  let qid = conn
+    .create_query(&t.def, &key_rec, &note_rec)
+    .expect("a query");
+  {
+    let query = conn.query_mut(qid).expect("the query");
+    query.set_program(Some(&program)).expect("the program");
+    query.set_input(0, 5).expect("the version");
+    query.set_input(1, 50).expect("the amount");
+    put_into(&t, &note_rec, query.attr_row_mut(), "note", "1");
+  }
+  let update = UidxOp::Write(WriteKind::Update);
+  let no_row = key_op::IC_NDB_ERROR_NO_SUCH_ROW as i32;
+  // Row 3 misses the check, and says the application's 6000 under
+  // either abort option. Row 2 passes it and misses the condition:
+  // the library's 7500 where the update aborts on error, and 626 where
+  // it ignores errors. Row 1 passes both.
+  for (id, aborts, ignores) in [
+    ("3", Some(6000), Some(6000)),
+    ("2", Some(7500), Some(no_row)),
+    ("1", None, None),
+  ] {
+    let query = conn.query_mut(qid).expect("the query");
+    put_into(&t, &key_rec, query.key_row_mut(), "id", id);
+    let (state, query_error, _) =
+      uidx_run(&mut conn, &t, qid, update, AbortOption::IgnoreError);
+    assert_eq!(state, CommitState::Committed, "row {}", id);
+    assert_eq!(query_error, ignores, "row {}", id);
+    let (state, query_error, trans_error) =
+      uidx_run(&mut conn, &t, qid, update, AbortOption::Default);
+    match aborts {
+      Some(code) => {
+        assert_eq!(state, CommitState::RolledBack, "row {}", id);
+        assert!(
+          query_error == Some(code) || trans_error == Some(code),
+          "row {}: {:?} {:?}",
+          id,
+          query_error,
+          trans_error
+        );
+      }
+      None => assert_eq!(state, CommitState::Committed, "row {}", id),
+    }
+  }
+  // The library's code is no application's: it is known to the error
+  // table as the missed condition, and no check may be given it.
+  assert!(IcError::new(7500).is_ndb_error());
+  let mut b = ProgramBuilder::new(&t.def);
+  let has = b.column(version);
+  let read = b.input(0);
+  let same = b.compare(Cmp::Eq, has, read);
+  b.refuse_unless(same, 7500);
+  let e = b.finish(None).expect_err("a code that is the library's");
+  assert_eq!(e.code, err::IC_ERROR_BAD_PROGRAM);
+}
+
+// ---- Memory instructions on the row a write inserts ----
+
+/// What an append fails with on a row that is being inserted.
+const IC_IT_WR_NOT_AN_UPDATE: i32 = 888;
+
+/// Make the `wrmem_api` table, empty: `dflt` and `n` have defaults,
+/// and `tag` and `out` are NULL in a new row.
+fn fill_wrmem() -> Option<()> {
+  mysql(&format!(
+    "CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.wrmem_api;
+     CREATE TABLE {db}.wrmem_api (
+       id INT NOT NULL PRIMARY KEY,
+       tag VARBINARY(16), dflt VARBINARY(16) DEFAULT 'abc',
+       n INT NOT NULL DEFAULT 7, `out` VARBINARY(40), w INT
+     ) ENGINE=NDB;",
+    db = IC_IT_DB
+  ))?;
+  Some(())
+}
+
+/// Row `id` of `wrmem_api` as MySQL has it: tag, dflt, n and out, the
+/// bytes in hexadecimal; none for no row.
+fn wrmem_row(id: i64) -> Option<String> {
+  let text = mysql(&format!(
+    "SELECT CONCAT_WS(',', IFNULL(HEX(tag), 'NULL'),
+       IFNULL(HEX(dflt), 'NULL'), n, IFNULL(HEX(`out`), 'NULL'))
+     FROM {}.wrmem_api WHERE id = {}",
+    IC_IT_DB, id
+  ))
+  .expect("the row");
+  let text = text.trim();
+  if text.is_empty() {
+    return None;
+  }
+  Some(text.to_string())
+}
+
+/// A write of row `id` of `wrmem_api`, which is not there, whose
+/// program is `steps` and then an accept, run on the insert: outputs 0
+/// to 2 if it committed, else the code it failed with. `steps` writes
+/// each of `outputs`.
+fn wrmem_insert(
+  conn: &mut ApidConnection,
+  t: &Table,
+  id: i64,
+  steps: &dyn Fn(&mut InstructionBuilder),
+) -> Result<[Option<i64>; 3], i32> {
+  assert_eq!(wrmem_row(id), None, "row {} is new", id);
+  let mut b = InstructionBuilder::new(&t.def);
+  steps(&mut b);
+  b.accept();
+  let program = b.finish().expect("the program");
+  let write = WrWrite {
+    id,
+    w: 1,
+    input: 0,
+    on_insert: true,
+    after: None,
+  };
+  let (state, qid, error) = wr_run(conn, t, &program, &write);
+  if state != CommitState::Committed {
+    assert_eq!(wrmem_row(id), None, "a refused insert leaves no row");
+    return Err(error.unwrap_or(-1));
+  }
+  let query = conn.query(qid).expect("the query");
+  Ok([query.output(0), query.output(1), query.output(2)])
+}
+
+#[test]
+fn wr_memory_instructions_work_on_the_row_a_write_inserts() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_wrmem().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "wrmem_api");
+  let tag = t.def.field_id("tag").expect("tag");
+  let dflt = t.def.field_id("dflt").expect("dflt");
+  let n = t.def.field_id("n").expect("n");
+  let out = t.def.field_id("out").expect("out");
+  let abc = hex_of(b"abc");
+  let untouched = format!("NULL,{},7,NULL", abc);
+
+  // A column read whole into memory finds the new row's default: dflt
+  // is its length byte and abc, four bytes in all. Output 0 the size,
+  // 1 the length byte, 2 the first of its bytes.
+  let reads = |b: &mut InstructionBuilder| {
+    b.set_integer(0, 0);
+    b.read_column_to_memory(dflt, 0, 1);
+    b.load(MemoryWidth::U8, 2, 4);
+    b.load(MemoryWidth::U8, 3, 5);
+    b.write_output(0, 1);
+    b.write_output(1, 2);
+    b.write_output(2, 3);
+  };
+  let gave = wrmem_insert(&mut conn, &t, 1, &reads);
+  assert_eq!(gave, Ok([Some(4), Some(3), Some(97)]));
+  assert_eq!(wrmem_row(1).as_deref(), Some(untouched.as_str()));
+
+  // An integer with a default is its four bytes, 7.
+  let reads_n = |b: &mut InstructionBuilder| {
+    b.set_integer(0, 0);
+    b.read_column_to_memory(n, 0, 1);
+    b.load(MemoryWidth::U32, 2, 4);
+    b.write_output(0, 1);
+    b.write_output(1, 2);
+  };
+  let gave = wrmem_insert(&mut conn, &t, 2, &reads_n);
+  assert_eq!(gave, Ok([Some(4), Some(7), None]));
+
+  // A column with no default is NULL in the new row: its size is NULL.
+  // Output 0 is 1 where it is, 0 where it is not.
+  let reads_null = |b: &mut InstructionBuilder| {
+    let is_null = b.label();
+    b.set_integer(0, 0);
+    b.set_integer(2, 1);
+    b.read_column_to_memory(tag, 0, 1);
+    b.jump_if_null(1, is_null);
+    b.set_integer(2, 0);
+    b.place(is_null);
+    b.write_output(0, 2);
+  };
+  let gave = wrmem_insert(&mut conn, &t, 3, &reads_null);
+  assert_eq!(gave, Ok([Some(1), None, None]));
+  assert_eq!(wrmem_row(3).as_deref(), Some(untouched.as_str()));
+
+  // A part of a column of the new row: two bytes of dflt from its
+  // first on, the length byte and a.
+  let reads_part = |b: &mut InstructionBuilder| {
+    b.set_integer(0, 0);
+    b.set_integer(1, 0);
+    b.set_integer(2, 2);
+    b.read_column_part(dflt, 0, 1, 2, 3);
+    b.load(MemoryWidth::U8, 4, 4);
+    b.load(MemoryWidth::U8, 5, 5);
+    b.write_output(0, 3);
+    b.write_output(1, 4);
+    b.write_output(2, 5);
+  };
+  let gave = wrmem_insert(&mut conn, &t, 4, &reads_part);
+  assert_eq!(gave, Ok([Some(2), Some(3), Some(97)]));
+
+  // `column` = `bytes`, which stand 4 bytes after the place in
+  // register 0; output 0 their number.
+  let writes = |column: u32, bytes: &'static [u8]| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, 16);
+      b.set_integer(1, 20);
+      b.copy_to_memory(1, 2, bytes);
+      b.write_column_from_memory(column, 0, 2);
+      b.write_output(0, 2);
+    }
+  };
+  // Into a column that is NULL in the new row, over one's default, and
+  // into an integer: the row is made with what the program wrote.
+  let gave = wrmem_insert(&mut conn, &t, 5, &writes(out, b"\x03xyz"));
+  assert_eq!(gave, Ok([Some(4), None, None]));
+  let xyz = format!("NULL,{},7,{}", abc, hex_of(b"xyz"));
+  assert_eq!(wrmem_row(5).as_deref(), Some(xyz.as_str()));
+  let gave = wrmem_insert(&mut conn, &t, 6, &writes(dflt, b"\x02hi"));
+  assert_eq!(gave, Ok([Some(3), None, None]));
+  let hi = format!("NULL,{},7,NULL", hex_of(b"hi"));
+  assert_eq!(wrmem_row(6).as_deref(), Some(hi.as_str()));
+  let gave = wrmem_insert(&mut conn, &t, 7, &writes(n, b"\x2A\x00\x00\x00"));
+  assert_eq!(gave, Ok([Some(4), None, None]));
+  let forty_two = format!("NULL,{},42,NULL", abc);
+  assert_eq!(wrmem_row(7).as_deref(), Some(forty_two.as_str()));
+
+  // More than the column holds is refused, and no row is made.
+  const OVER: &[u8; 18] = b"\x1101234567890123456";
+  let gave = wrmem_insert(&mut conn, &t, 8, &writes(tag, OVER));
+  assert_eq!(gave, Err(IC_IT_MEM_TOO_BIG));
+
+  // A size of 0 makes a column NULL, a default's too.
+  let nulls = |b: &mut InstructionBuilder| {
+    b.set_integer(0, 16);
+    b.set_integer(1, 0);
+    b.write_column_from_memory(dflt, 0, 1);
+    b.write_output(0, 1);
+  };
+  let gave = wrmem_insert(&mut conn, &t, 9, &nulls);
+  assert_eq!(gave, Ok([Some(0), None, None]));
+  assert_eq!(wrmem_row(9).as_deref(), Some("NULL,NULL,7,NULL"));
+
+  // A column of the new row copied to another: the default read, and
+  // written with the size the read gave.
+  let copies = |b: &mut InstructionBuilder| {
+    b.set_integer(0, 0);
+    b.read_column_to_memory(dflt, 0, 1);
+    b.write_column_from_memory(out, 0, 1);
+    b.write_output(0, 1);
+  };
+  let gave = wrmem_insert(&mut conn, &t, 10, &copies);
+  assert_eq!(gave, Ok([Some(4), None, None]));
+  let copied = format!("NULL,{},7,{}", abc, abc);
+  assert_eq!(wrmem_row(10).as_deref(), Some(copied.as_str()));
+
+  // An append is for an update alone: on the row a write inserts the
+  // data node refuses it with 888, to a column with a default as to
+  // one that is NULL, and no row is made. The bytes stand 8 bytes
+  // after the place in register 0, a length byte first.
+  let appends = |column: u32| {
+    move |b: &mut InstructionBuilder| {
+      b.set_integer(0, 0);
+      b.set_integer(1, 8);
+      b.copy_to_memory(1, 2, b"\x02!?");
+      b.append_column_from_memory(column, 0, 2);
+      b.write_output(0, 2);
+    }
+  };
+  for (id, column) in [(11, dflt), (12, tag)] {
+    let gave = wrmem_insert(&mut conn, &t, id, &appends(column));
+    assert_eq!(gave, Err(IC_IT_WR_NOT_AN_UPDATE), "row {}", id);
+  }
+}
+
+// ---- Programs through a unique index ----
+
+/// The code [`uidx_take`] refuses with: val is too little, or NULL.
+const IC_IT_UIDX_LITTLE: i32 = 6001;
+
+/// Make and fill the `uidx` table, its unique key `code` a hundred
+/// times its id and val ten times, NULL on row 3.
+fn fill_uidx() -> Option<()> {
+  mysql(&format!(
+    "CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.uidx;
+     CREATE TABLE {db}.uidx (
+       id INT NOT NULL PRIMARY KEY,
+       code INT NOT NULL, val INT, note INT NOT NULL,
+       UNIQUE KEY uidx_code (code)
+     ) ENGINE=NDB;
+     INSERT INTO {db}.uidx VALUES
+       (1, 100, 10, 0), (2, 200, 20, 0), (3, 300, NULL, 0),
+       (4, 400, 40, 0), (5, 500, 50, 0);",
+    db = IC_IT_DB
+  ))?;
+  Some(())
+}
+
+/// Unless val >= input 0 refuse with 6001; output 0 = val as it was;
+/// val = val - input 0.
+fn uidx_take(def: &Arc<TableDef>) -> Arc<Program> {
+  let val = def.field_id("val").expect("val");
+  let mut b = ProgramBuilder::new(def);
+  let held = b.column(val);
+  let amount = b.input(0);
+  let enough = b.compare(Cmp::Ge, held, amount);
+  b.refuse_unless(enough, IC_IT_UIDX_LITTLE as u32);
+  b.output(0, held);
+  let left = b.subtract(held, amount);
+  b.assign(val, left);
+  b.finish(None).expect("the program")
+}
+
+/// The condition val = input 0, and output 0 = val * 2.
+fn uidx_same(def: &Arc<TableDef>) -> Arc<Program> {
+  let val = def.field_id("val").expect("val");
+  let mut b = ProgramBuilder::new(def);
+  let held = b.column(val);
+  let read = b.input(0);
+  let same = b.compare(Cmp::Eq, held, read);
+  let two = b.integer(2);
+  let twice = b.multiply(held, two);
+  b.output(0, twice);
+  b.finish(Some(same)).expect("the program")
+}
+
+/// What a query through the index of `uidx` is run as.
+#[derive(Clone, Copy, Debug)]
+enum UidxOp {
+  Read(ReadKind),
+  Write(WriteKind),
+}
+
+/// Run `qid` as `op` with `option`, as a transaction of its own: how
+/// the transaction ended, and the query's error and the transaction's.
+fn uidx_run(
+  conn: &mut ApidConnection,
+  t: &Table,
+  qid: QueryId,
+  op: UidxOp,
+  option: AbortOption,
+) -> (CommitState, Option<i32>, Option<i32>) {
+  let tid = conn
+    .start_transaction(TransactionHint::Any, Some(&t.def))
+    .expect("a transaction");
+  match op {
+    UidxOp::Read(kind) => {
+      let args = ReadKeyArgs {
+        kind,
+        abort_option: option,
+        ..ReadKeyArgs::default()
+      };
+      conn.read_key(qid, tid, &args).expect("define the read");
+    }
+    UidxOp::Write(kind) => {
+      let args = WriteKeyArgs {
+        kind,
+        abort_option: option,
+        ..WriteKeyArgs::default()
+      };
+      conn.write_key(qid, tid, &args).expect("define the write");
+    }
+  }
+  conn.commit_transaction(tid).expect("commit");
+  let state = finish(conn, tid);
+  let query_error = conn.query(qid).expect("the query").error();
+  let trans_error = conn.transaction(tid).expect("the transaction").error();
+  conn.close_transaction(tid).expect("close");
+  (
+    state,
+    query_error.map(|e| e.code),
+    trans_error.map(|e| e.code),
+  )
+}
+
+/// A column of row `id` of `uidx` as MySQL has it, -1 for a NULL and
+/// -2 for no row.
+fn uidx_of(column: &str, id: i64) -> i64 {
+  count_of(&format!(
+    "SELECT IFNULL((SELECT IFNULL({}, -1) FROM {}.uidx WHERE id = {}), -2)",
+    column, IC_IT_DB, id
+  ))
+}
+
+#[test]
+fn uidx_an_update_through_a_unique_index_runs_its_program() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_uidx().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "uidx");
+  let index = bind_unique_index(&mut conn, "uidx_code", "uidx");
+  let key_rec = record_over(&t, &["code"]);
+  let note_rec = record_over(&t, &["note"]);
+  let val_rec = record_over(&t, &["val"]);
+  let take = uidx_take(&t.def);
+  let same = uidx_same(&t.def);
+  let qid = conn
+    .create_unique_query(&index, &key_rec, &note_rec)
+    .expect("a unique query");
+  let aborts = AbortOption::Default;
+  let ignores = AbortOption::IgnoreError;
+  let update = UidxOp::Write(WriteKind::Update);
+  let set = |conn: &mut ApidConnection, code: &str, input: i64, note: &str| {
+    let query = conn.query_mut(qid).expect("the query");
+    put_into(&t, &key_rec, query.key_row_mut(), "code", code);
+    put_into(&t, &note_rec, query.attr_row_mut(), "note", note);
+    query.set_input(0, input).expect("the input");
+  };
+
+  // The row found through the index passes the check: the program's
+  // assignment and the update's own value are both made, the output is
+  // val as it was, and val is read back as the program left it.
+  {
+    let query = conn.query_mut(qid).expect("the query");
+    query.set_program(Some(&take)).expect("the program");
+    query.set_reads_after(Some(&val_rec)).expect("reads after");
+  }
+  set(&mut conn, "100", 3, "1");
+  let ended = uidx_run(&mut conn, &t, qid, update, aborts);
+  assert_eq!(ended, (CommitState::Committed, None, None));
+  let query = conn.query(qid).expect("the query");
+  assert_eq!(query.output(0), Some(10));
+  assert_eq!(get_from(&t, &val_rec, query.after_row(), "val"), "7");
+  assert_eq!((uidx_of("val", 1), uidx_of("note", 1)), (7, 1));
+
+  // A row that misses the check, too little or NULL: the transaction
+  // rolls back with the check's code where the update aborts on error,
+  // and the update fails alone with it where it ignores errors. The
+  // row is as it was, and there is no output.
+  for (code, id, val) in [("200", 2, 20), ("300", 3, -1)] {
+    set(&mut conn, code, 50, "9");
+    let (state, query_error, trans_error) =
+      uidx_run(&mut conn, &t, qid, update, aborts);
+    assert_eq!(state, CommitState::RolledBack, "row {}", id);
+    assert!(
+      query_error == Some(IC_IT_UIDX_LITTLE)
+        || trans_error == Some(IC_IT_UIDX_LITTLE),
+      "row {}: {:?} {:?}",
+      id,
+      query_error,
+      trans_error
+    );
+    let ended = uidx_run(&mut conn, &t, qid, update, ignores);
+    assert_eq!(
+      ended,
+      (CommitState::Committed, Some(IC_IT_UIDX_LITTLE), None),
+      "row {}",
+      id
+    );
+    assert_eq!(conn.query(qid).expect("the query").output(0), None);
+    assert_eq!((uidx_of("val", id), uidx_of("note", id)), (val, 0));
+  }
+
+  // A key the index does not hold is 626, as without a program.
+  set(&mut conn, "999", 1, "9");
+  let ended = uidx_run(&mut conn, &t, qid, update, ignores);
+  let no_row = key_op::IC_NDB_ERROR_NO_SUCH_ROW as i32;
+  assert_eq!(ended, (CommitState::Committed, Some(no_row), None));
+
+  // A program's condition: 7500 where the update aborts on error, 626
+  // where it ignores errors, and the update made where it holds.
+  {
+    let query = conn.query_mut(qid).expect("the query");
+    query.set_program(Some(&same)).expect("the program");
+    query.set_reads_after(None).expect("no reads after");
+  }
+  set(&mut conn, "400", 41, "9");
+  let (state, query_error, trans_error) =
+    uidx_run(&mut conn, &t, qid, update, aborts);
+  assert_eq!(state, CommitState::RolledBack);
+  assert!(
+    query_error == Some(7500) || trans_error == Some(7500),
+    "{:?} {:?}",
+    query_error,
+    trans_error
+  );
+  let ended = uidx_run(&mut conn, &t, qid, update, ignores);
+  assert_eq!(ended, (CommitState::Committed, Some(no_row), None));
+  assert_eq!(uidx_of("note", 4), 0);
+  set(&mut conn, "400", 40, "4");
+  let ended = uidx_run(&mut conn, &t, qid, update, aborts);
+  assert_eq!(ended, (CommitState::Committed, None, None));
+  assert_eq!(conn.query(qid).expect("the query").output(0), Some(80));
+  assert_eq!(uidx_of("note", 4), 4);
+
+  // A write through an index is refused with a program as without.
+  let tid = conn
+    .start_transaction(TransactionHint::Any, Some(&t.def))
+    .expect("a transaction");
+  for on_insert in [false, true] {
+    let args = WriteKeyArgs {
+      kind: WriteKind::Write,
+      program_on_insert: on_insert,
+      ..WriteKeyArgs::default()
+    };
+    let e = conn.write_key(qid, tid, &args).expect_err("a write");
+    assert_eq!(e.code, err::IC_ERROR_NOT_SUPPORTED);
+  }
+  conn.rollback_transaction(tid).expect("roll back");
+  let _ = finish(&mut conn, tid);
+  conn.close_transaction(tid).expect("close");
+}
+
+#[test]
+fn uidx_a_delete_and_a_read_through_a_unique_index_run_their_program() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_uidx().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "uidx");
+  let index = bind_unique_index(&mut conn, "uidx_code", "uidx");
+  let key_rec = record_over(&t, &["code"]);
+  let same = uidx_same(&t.def);
+  let qid = conn
+    .create_unique_query(&index, &key_rec, &t.rec)
+    .expect("a unique query");
+  let aborts = AbortOption::AbortOnError;
+  let ignores = AbortOption::IgnoreError;
+  let no_row = key_op::IC_NDB_ERROR_NO_SUCH_ROW as i32;
+  conn
+    .query_mut(qid)
+    .expect("the query")
+    .set_program(Some(&same))
+    .expect("the program");
+  let set = |conn: &mut ApidConnection, code: &str, input: i64| {
+    let query = conn.query_mut(qid).expect("the query");
+    put_into(&t, &key_rec, query.key_row_mut(), "code", code);
+    query.set_input(0, input).expect("the input");
+  };
+
+  // A read: the row where the condition holds, with its output, by
+  // each kind of read; refused where it does not.
+  for kind in [
+    ReadKind::Simple,
+    ReadKind::Locked,
+    ReadKind::Exclusive,
+    ReadKind::Committed,
+  ] {
+    set(&mut conn, "200", 20);
+    let ended = uidx_run(&mut conn, &t, qid, UidxOp::Read(kind), ignores);
+    assert_eq!(ended, (CommitState::Committed, None, None), "{:?}", kind);
+    let query = conn.query(qid).expect("the query");
+    assert_eq!(t.get(query.attr_row(), "id"), "2", "{:?}", kind);
+    assert_eq!(query.output(0), Some(40), "{:?}", kind);
+    set(&mut conn, "200", 21);
+    let ended = uidx_run(&mut conn, &t, qid, UidxOp::Read(kind), ignores);
+    assert_eq!(
+      ended,
+      (CommitState::Committed, Some(no_row), None),
+      "{:?}",
+      kind
+    );
+    assert_eq!(conn.query(qid).expect("the query").output(0), None);
+  }
+  set(&mut conn, "200", 21);
+  let read = UidxOp::Read(ReadKind::Locked);
+  let (state, query_error, trans_error) =
+    uidx_run(&mut conn, &t, qid, read, aborts);
+  assert_eq!(state, CommitState::RolledBack);
+  assert!(
+    query_error == Some(7500) || trans_error == Some(7500),
+    "{:?} {:?}",
+    query_error,
+    trans_error
+  );
+
+  // A delete: the row stays where the condition does not hold, and
+  // goes where it does, its output what the program gave before.
+  let delete = UidxOp::Write(WriteKind::Delete);
+  set(&mut conn, "500", 51);
+  let ended = uidx_run(&mut conn, &t, qid, delete, ignores);
+  assert_eq!(ended, (CommitState::Committed, Some(no_row), None));
+  let (state, query_error, trans_error) =
+    uidx_run(&mut conn, &t, qid, delete, aborts);
+  assert_eq!(state, CommitState::RolledBack);
+  assert!(
+    query_error == Some(7500) || trans_error == Some(7500),
+    "{:?} {:?}",
+    query_error,
+    trans_error
+  );
+  assert_eq!(uidx_of("val", 5), 50, "the row is still there");
+  set(&mut conn, "500", 50);
+  let ended = uidx_run(&mut conn, &t, qid, delete, aborts);
+  assert_eq!(ended, (CommitState::Committed, None, None));
+  assert_eq!(conn.query(qid).expect("the query").output(0), Some(100));
+  assert_eq!(uidx_of("val", 5), -2, "the row is gone");
+}
+
+#[test]
+fn uidx_an_executor_runs_programs_through_a_unique_index() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_uidx().is_none() {
+    return;
+  }
+  let executor = executor_with(&cluster, 64, 256);
+  let mut submitter = executor.submitter();
+  let t = bind_through(&submitter, "uidx");
+  let index = submitter
+    .index_bind(IC_IT_DB, "uidx_code$unique", "uidx")
+    .expect("bind the index");
+  let key_rec = record_over(&t, &["code"]);
+  let note_rec = record_over(&t, &["note"]);
+  let val_rec = record_over(&t, &["val"]);
+  let take = uidx_take(&t.def);
+  let same = uidx_same(&t.def);
+  let updates = OpShape::new_unique(&index, &key_rec, &note_rec)
+    .expect("a shape")
+    .with_program(&take)
+    .expect("with the program")
+    .reading_after(&val_rec)
+    .expect("reading after");
+  let deletes = OpShape::new_unique(&index, &key_rec, &note_rec)
+    .expect("a shape")
+    .with_program(&same)
+    .expect("with the program");
+
+  // Three updates and a delete that ignore errors, in one transaction:
+  // rows 1 and 4 pass, row 2 has too little and row 3 a NULL, and the
+  // delete of row 5 finds its val as its input says.
+  let mut request = Request::new();
+  for code in ["100", "200", "300", "400"] {
+    let mut op = KeyOp::write(&updates, WriteKind::Update);
+    op.set_abort_option(AbortOption::IgnoreError);
+    op.set_input(0, 30).expect("the amount");
+    put_into(&t, &key_rec, op.key_row_mut(), "code", code);
+    put_into(&t, &note_rec, op.attr_row_mut(), "note", "7");
+    request.push(op);
+  }
+  let mut op = KeyOp::write(&deletes, WriteKind::Delete);
+  op.set_abort_option(AbortOption::IgnoreError);
+  op.set_input(0, 50).expect("the val");
+  put_into(&t, &key_rec, op.key_row_mut(), "code", "500");
+  request.push(op);
+  submitter.execute(&mut request).expect("run the request");
+  assert_eq!(request.commit_state(), CommitState::Committed);
+  let mut said: Vec<Option<i32>> = Vec::new();
+  let mut gave: Vec<Option<i64>> = Vec::new();
+  for op in request.ops() {
+    said.push(op.error().map(|e| e.code));
+    gave.push(op.output(0));
+  }
+  let little = Some(IC_IT_UIDX_LITTLE);
+  assert_eq!(said, [little, little, little, None, None]);
+  assert_eq!(gave, [None, None, None, Some(40), Some(100)]);
+  let after = request.ops()[3].after_row();
+  assert_eq!(get_from(&t, &val_rec, after, "val"), "10");
+  assert_eq!((uidx_of("val", 4), uidx_of("note", 4)), (10, 7));
+  assert_eq!((uidx_of("val", 1), uidx_of("note", 1)), (10, 0));
+  assert_eq!(uidx_of("val", 5), -2, "the row is gone");
+}
+
+#[test]
+fn uidx_a_program_through_a_unique_index_assigns_an_indexed_column() {
+  let cluster = match cluster() {
+    Some(cluster) => cluster,
+    None => return,
+  };
+  if fill_uidx().is_none() {
+    return;
+  }
+  let mut conn = cluster.global.create_connection().expect("a connection");
+  let t = bind(&mut conn, "uidx");
+  let index = bind_unique_index(&mut conn, "uidx_code", "uidx");
+  let key_rec = record_over(&t, &["code"]);
+  let note_rec = record_over(&t, &["note"]);
+  let code = t.def.field_id("code").expect("code");
+
+  // code = code + input 0, on the row found by code.
+  let mut b = ProgramBuilder::new(&t.def);
+  let held = b.column(code);
+  let step = b.input(0);
+  let moved = b.add(held, step);
+  b.assign(code, moved);
+  let moves = b.finish(None).expect("the program");
+  let qid = conn
+    .create_unique_query(&index, &key_rec, &note_rec)
+    .expect("a unique query");
+  {
+    let query = conn.query_mut(qid).expect("the query");
+    query.set_program(Some(&moves)).expect("the program");
+    query.set_input(0, 11).expect("the step");
+    put_into(&t, &key_rec, query.key_row_mut(), "code", "100");
+    put_into(&t, &note_rec, query.attr_row_mut(), "note", "1");
+  }
+  let update = UidxOp::Write(WriteKind::Update);
+  let ended = uidx_run(&mut conn, &t, qid, update, AbortOption::Default);
+  assert_eq!(ended, (CommitState::Committed, None, None));
+  assert_eq!((uidx_of("code", 1), uidx_of("note", 1)), (111, 1));
+
+  // The data node keeps the index: the row is found by its new code,
+  // and no longer by the old one.
+  let reader = conn
+    .create_unique_query(&index, &key_rec, &t.rec)
+    .expect("a unique query");
+  let no_row = key_op::IC_NDB_ERROR_NO_SUCH_ROW as i32;
+  for (find, error) in [("111", None), ("100", Some(no_row))] {
+    let query = conn.query_mut(reader).expect("the query");
+    put_into(&t, &key_rec, query.key_row_mut(), "code", find);
+    let read = UidxOp::Read(ReadKind::Locked);
+    let ended = uidx_run(&mut conn, &t, reader, read, AbortOption::IgnoreError);
+    assert_eq!(ended, (CommitState::Committed, error, None), "{}", find);
+  }
+
+  // A code another row has is refused as any update to one is, with
+  // 893, and the row keeps its code.
+  {
+    let query = conn.query_mut(qid).expect("the query");
+    query.set_input(0, 89).expect("the step");
+    put_into(&t, &key_rec, query.key_row_mut(), "code", "111");
+    put_into(&t, &note_rec, query.attr_row_mut(), "note", "2");
+  }
+  let (state, query_error, trans_error) =
+    uidx_run(&mut conn, &t, qid, update, AbortOption::Default);
+  assert_eq!(state, CommitState::RolledBack);
+  assert!(
+    query_error == Some(893) || trans_error == Some(893),
+    "{:?} {:?}",
+    query_error,
+    trans_error
+  );
+  assert_eq!((uidx_of("code", 1), uidx_of("note", 1)), (111, 1));
 }

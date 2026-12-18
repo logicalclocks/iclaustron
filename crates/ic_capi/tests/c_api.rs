@@ -1630,14 +1630,15 @@ fn c_api_index_scans_on_a_connection_and_through_an_executor() {
   }
 }
 
-/// Rows in the `capi_prog` table: id 1 up, val ten times the id, cnt 0.
+/// Rows in the `capi_prog` table: id 1 up, val ten times the id, cnt 0,
+/// tag "tag" and the id, flags the id as bits.
 const IC_IT_CAPI_PROG_ROWS: i64 = 10;
 
 fn setup_capi_prog_table() -> Option<()> {
   let mut values: Vec<String> = Vec::new();
   let mut id: i64 = 1;
   while id <= IC_IT_CAPI_PROG_ROWS {
-    values.push(format!("({}, {}, 0)", id, id * 10));
+    values.push(format!("({}, {}, 0, 'tag{}', {})", id, id * 10, id, id));
     id += 1;
   }
   mysql(&format!(
@@ -1646,7 +1647,9 @@ fn setup_capi_prog_table() -> Option<()> {
      CREATE TABLE {db}.capi_prog (
        id INT NOT NULL PRIMARY KEY,
        val INT,
-       cnt BIGINT UNSIGNED NOT NULL
+       cnt BIGINT UNSIGNED NOT NULL,
+       tag VARCHAR(8),
+       flags BIT(8)
      ) ENGINE=NDB;
      INSERT INTO {db}.capi_prog VALUES {values};",
     db = IC_IT_DB,
@@ -1739,6 +1742,370 @@ fn c_api_programs_filter_scans_guard_updates_and_count() {
     ids.sort();
     assert_eq!(ids, [5, 6, 7, 8, 9, 10], "val above 45");
 
+    // WHERE tag LIKE 'tag1%', as a condition; and WHERE tag NOT LIKE
+    // 'tag1%', by instructions that jump to the ACCEPT.
+    let tag = field(table, "tag");
+    let pattern = b"tag1%";
+    assert_eq!(ic_program_builder_create(table, &mut builder), 0);
+    let column = ic_program_column(builder, tag);
+    let like =
+      ic_program_like(builder, column, pattern.as_ptr(), pattern.len());
+    assert_ne!(like, IC_PROGRAM_NONE);
+    let mut matched: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_program_builder_finish(builder, like, &mut matched);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    assert_eq!(
+      ic_program_like(builder, column, std::ptr::null(), 0),
+      IC_PROGRAM_NONE
+    );
+    // No pattern, and a column of integers, fail the finish.
+    let empty = ic_program_not_like(builder, column, pattern.as_ptr(), 0);
+    let ret = ic_program_builder_finish(builder, empty, &mut refused);
+    assert_eq!(ret, IC_ERROR_BAD_PROGRAM);
+    let number = ic_program_column(builder, val);
+    let none =
+      ic_program_not_like(builder, number, pattern.as_ptr(), pattern.len());
+    let ret = ic_program_builder_finish(builder, none, &mut refused);
+    assert_eq!(ret, IC_ERROR_NOT_SUPPORTED);
+    ic_program_builder_free(builder);
+    let mut steps: *mut IcInstructionBuilder = std::ptr::null_mut();
+    assert_eq!(ic_instructions_create(table, &mut steps), 0);
+    let yes = ic_instructions_label(steps);
+    let ret = ic_instructions_jump_if_not_like(
+      steps,
+      tag,
+      pattern.as_ptr(),
+      pattern.len(),
+      yes,
+    );
+    assert_eq!(ret, 0);
+    assert_eq!(ic_instructions_refuse(steps), 0);
+    assert_eq!(ic_instructions_place(steps, yes), 0);
+    assert_eq!(ic_instructions_accept(steps), 0);
+    let mut unmatched: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_instructions_finish(steps, &mut unmatched);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    assert_eq!(
+      ic_instructions_jump_if_like(steps, tag, std::ptr::null(), 0, yes),
+      IC_ERROR_NULL_POINTER
+    );
+    ic_instructions_free(steps);
+    let others: Vec<i64> = (2..=9).collect();
+    for (program, expect) in [(matched, vec![1, 10]), (unmatched, others)] {
+      assert_eq!(ic_apid_conn_set_scan_program(conn, scan, program), 0);
+      assert_eq!(ic_apid_conn_start_scan(conn, scan, &args), 0);
+      let mut ids: Vec<i64> = Vec::new();
+      loop {
+        let ret = ic_apid_conn_next_row(conn, scan, &mut more);
+        assert_eq!(ret, 0, "next row: {}", message(ret));
+        if !more {
+          break;
+        }
+        let row = ic_apid_scan_row(conn, scan, &mut len);
+        ids.push(get(rec, row, len, id).parse().expect("an id"));
+      }
+      ids.sort();
+      assert_eq!(ids, expect, "tag like tag1%");
+    }
+    assert_eq!(ic_apid_conn_set_scan_program(conn, scan, filter), 0);
+    ic_program_free(unmatched);
+    ic_program_free(matched);
+
+    // Columns compared by instructions: a tag that is not NULL, a val
+    // that holds a value, id < val, and tag >= 'tag3' as characters
+    // compare, which 'tag1', 'tag10' and 'tag2' are not.
+    let row_size = ic_record_row_size(rec) as usize;
+    let mut three = vec![0u8; row_size];
+    put(rec, three.as_mut_ptr(), row_size, &[(tag, "tag3")]);
+    assert_eq!(ic_instructions_create(table, &mut steps), 0);
+    let yes = ic_instructions_label(steps);
+    let no = ic_instructions_label(steps);
+    let held = ic_instructions_label(steps);
+    assert_eq!(ic_instructions_jump_if_column_null(steps, tag, no), 0);
+    assert_eq!(ic_instructions_jump_if_column_value(steps, val, held), 0);
+    assert_eq!(ic_instructions_refuse(steps), 0);
+    assert_eq!(ic_instructions_place(steps, held), 0);
+    let ret = ic_instructions_jump_if_columns(steps, IC_CMP_GE, id, val, no);
+    assert_eq!(ret, 0);
+    let ret = ic_instructions_jump_if_column(
+      steps,
+      IC_CMP_GE,
+      tag,
+      rec,
+      three.as_ptr(),
+      row_size,
+      yes,
+    );
+    assert_eq!(ret, 0);
+    assert_eq!(ic_instructions_place(steps, no), 0);
+    assert_eq!(ic_instructions_refuse(steps), 0);
+    assert_eq!(ic_instructions_place(steps, yes), 0);
+    assert_eq!(ic_instructions_accept(steps), 0);
+    let mut compared: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_instructions_finish(steps, &mut compared);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    assert_eq!(
+      ic_instructions_jump_if_column(
+        steps,
+        IC_CMP_GE,
+        tag,
+        std::ptr::null(),
+        three.as_ptr(),
+        row_size,
+        yes
+      ),
+      IC_ERROR_NULL_POINTER
+    );
+    // An unknown comparison, and columns of two types, fail the finish.
+    for unknown in [true, false] {
+      let ret = if unknown {
+        ic_instructions_jump_if_columns(steps, 99, id, val, yes)
+      } else {
+        ic_instructions_jump_if_columns(steps, IC_CMP_EQ, tag, val, yes)
+      };
+      assert_eq!(ret, 0);
+      assert_eq!(ic_instructions_accept(steps), 0);
+      let ret = ic_instructions_finish(steps, &mut refused);
+      assert_ne!(ret, 0, "unknown {}", unknown);
+      ic_instructions_free(steps);
+      assert_eq!(ic_instructions_create(table, &mut steps), 0);
+    }
+    ic_instructions_free(steps);
+    assert_eq!(ic_apid_conn_set_scan_program(conn, scan, compared), 0);
+    assert_eq!(ic_apid_conn_start_scan(conn, scan, &args), 0);
+    let mut ids: Vec<i64> = Vec::new();
+    loop {
+      let ret = ic_apid_conn_next_row(conn, scan, &mut more);
+      assert_eq!(ret, 0, "next row: {}", message(ret));
+      if !more {
+        break;
+      }
+      let row = ic_apid_scan_row(conn, scan, &mut len);
+      ids.push(get(rec, row, len, id).parse().expect("an id"));
+    }
+    ids.sort();
+    assert_eq!(ids, [3, 4, 5, 6, 7, 8, 9], "tag from tag3 on");
+
+    // The bits of flags, a BIT(8) that holds the id, against row 3's
+    // as a mask: both of its bits as a condition, which ids 3 and 7
+    // have, and neither by an instruction, which ids 4 and 8 have.
+    assert_eq!(ic_apid_conn_start_scan(conn, scan, &args), 0);
+    let mut mask: Vec<u8> = Vec::new();
+    loop {
+      let ret = ic_apid_conn_next_row(conn, scan, &mut more);
+      assert_eq!(ret, 0, "next row: {}", message(ret));
+      if !more {
+        break;
+      }
+      let row = ic_apid_scan_row(conn, scan, &mut len);
+      if get(rec, row, len, id) == "3" {
+        mask = std::slice::from_raw_parts(row, len).to_vec();
+      }
+    }
+    assert_eq!(mask.len(), row_size);
+    let flags = field(table, "flags");
+    assert_eq!(ic_program_builder_create(table, &mut builder), 0);
+    let column = ic_program_column(builder, flags);
+    let both =
+      ic_program_constant(builder, rec, mask.as_ptr(), mask.len(), flags);
+    let all = ic_program_bit_test(builder, IC_BITS_ALL_SET, column, both);
+    assert_ne!(all, IC_PROGRAM_NONE);
+    let mut all_set: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_program_builder_finish(builder, all, &mut all_set);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    assert_eq!(
+      ic_program_bit_test(builder, 99, column, both),
+      IC_PROGRAM_NONE
+    );
+    // A column that is no BIT column fails the finish.
+    let number = ic_program_column(builder, val);
+    let none = ic_program_bit_test(builder, IC_BITS_ANY_SET, number, both);
+    let ret = ic_program_builder_finish(builder, none, &mut refused);
+    assert_eq!(ret, IC_ERROR_NOT_SUPPORTED);
+    ic_program_builder_free(builder);
+    assert_eq!(ic_instructions_create(table, &mut steps), 0);
+    let yes = ic_instructions_label(steps);
+    let ret = ic_instructions_jump_if_bits(
+      steps,
+      IC_BITS_NONE_SET,
+      flags,
+      rec,
+      mask.as_ptr(),
+      mask.len(),
+      yes,
+    );
+    assert_eq!(ret, 0);
+    assert_eq!(ic_instructions_refuse(steps), 0);
+    assert_eq!(ic_instructions_place(steps, yes), 0);
+    assert_eq!(ic_instructions_accept(steps), 0);
+    let mut none_set: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_instructions_finish(steps, &mut none_set);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    assert_eq!(
+      ic_instructions_jump_if_bits(
+        steps,
+        IC_BITS_NONE_SET,
+        flags,
+        std::ptr::null(),
+        mask.as_ptr(),
+        mask.len(),
+        yes
+      ),
+      IC_ERROR_NULL_POINTER
+    );
+    ic_instructions_free(steps);
+    for (program, expect) in [(all_set, [3i64, 7]), (none_set, [4, 8])] {
+      assert_eq!(ic_apid_conn_set_scan_program(conn, scan, program), 0);
+      assert_eq!(ic_apid_conn_start_scan(conn, scan, &args), 0);
+      let mut ids: Vec<i64> = Vec::new();
+      loop {
+        let ret = ic_apid_conn_next_row(conn, scan, &mut more);
+        assert_eq!(ret, 0, "next row: {}", message(ret));
+        if !more {
+          break;
+        }
+        let row = ic_apid_scan_row(conn, scan, &mut len);
+        ids.push(get(rec, row, len, id).parse().expect("an id"));
+      }
+      ids.sort();
+      assert_eq!(ids, expect, "the bits of flags");
+    }
+    ic_program_free(none_set);
+    ic_program_free(all_set);
+
+    // A fragment's last row. Each fragment returns the first row it
+    // meets whose id is 5 or above and no row after it, by a condition
+    // to stop after and by an instruction; a row below 5 passes.
+    assert_eq!(ic_program_builder_create(table, &mut builder), 0);
+    let column = ic_program_column(builder, id);
+    let five = ic_program_integer(builder, 5);
+    let from_five = ic_program_compare(builder, IC_CMP_GE, column, five);
+    assert_eq!(ic_program_stop_after(builder, from_five), 0);
+    let mut stop_after: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_program_builder_finish_no_condition(builder, &mut stop_after);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    assert!(ic_program_stops(stop_after));
+    // A second condition to stop after fails the finish.
+    assert_eq!(ic_program_stop_after(builder, from_five), 0);
+    let ret = ic_program_builder_finish_no_condition(builder, &mut refused);
+    assert_eq!(ret, IC_ERROR_BAD_PROGRAM);
+    ic_program_builder_free(builder);
+    assert_eq!(
+      ic_program_stop_after(std::ptr::null_mut(), from_five),
+      IC_ERROR_NULL_POINTER
+    );
+    assert_eq!(ic_instructions_create(table, &mut steps), 0);
+    let last = ic_instructions_label(steps);
+    assert_eq!(ic_instructions_read_column(steps, 0, id), 0);
+    let ret = ic_instructions_jump_if_integer(steps, IC_CMP_GE, 0, 5, last);
+    assert_eq!(ret, 0);
+    assert_eq!(ic_instructions_accept(steps), 0);
+    assert_eq!(ic_instructions_place(steps, last), 0);
+    assert_eq!(ic_instructions_accept_last(steps), 0);
+    let mut accept_last: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_instructions_finish(steps, &mut accept_last);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    assert!(ic_program_stops(accept_last));
+    assert!(!ic_program_stops(filter));
+    assert!(!ic_program_stops(std::ptr::null()));
+    ic_instructions_free(steps);
+    assert_eq!(
+      ic_instructions_accept_last(std::ptr::null_mut()),
+      IC_ERROR_NULL_POINTER
+    );
+    let fragments: usize = mysql(&format!(
+      "SELECT COUNT(*) FROM information_schema.partitions
+       WHERE table_schema = '{}' AND table_name = 'capi_prog'",
+      IC_IT_DB
+    ))
+    .expect("the partitions")
+    .trim()
+    .parse()
+    .expect("a count");
+    for program in [stop_after, accept_last] {
+      assert_eq!(ic_apid_conn_set_scan_program(conn, scan, program), 0);
+      assert_eq!(ic_apid_conn_start_scan(conn, scan, &args), 0);
+      let mut lasts = 0;
+      let mut rows = 0;
+      loop {
+        let ret = ic_apid_conn_next_row(conn, scan, &mut more);
+        assert_eq!(ret, 0, "next row: {}", message(ret));
+        if !more {
+          break;
+        }
+        let row = ic_apid_scan_row(conn, scan, &mut len);
+        let found: i64 = get(rec, row, len, id).parse().expect("an id");
+        rows += 1;
+        if found >= 5 {
+          lasts += 1;
+        }
+      }
+      // At least the one that stopped a fragment, and no more than
+      // one for each fragment.
+      assert!(lasts >= 1, "a last row: {} of {}", lasts, rows);
+      assert!(lasts <= fragments, "{} last rows", lasts);
+    }
+    ic_program_free(accept_last);
+    ic_program_free(stop_after);
+
+    // Outputs, for each row of a scan: output 1 = val + 5 for the rows
+    // whose id is 5 or above, by instructions.
+    assert_eq!(ic_instructions_create(table, &mut steps), 0);
+    let pass = ic_instructions_label(steps);
+    assert_eq!(ic_instructions_read_column(steps, 0, id), 0);
+    let ret = ic_instructions_jump_if_integer(steps, IC_CMP_GE, 0, 5, pass);
+    assert_eq!(ret, 0);
+    assert_eq!(ic_instructions_refuse(steps), 0);
+    assert_eq!(ic_instructions_place(steps, pass), 0);
+    assert_eq!(ic_instructions_read_column(steps, 1, val), 0);
+    assert_eq!(ic_instructions_add_integer(steps, 2, 1, 5), 0);
+    assert_eq!(ic_instructions_write_output(steps, 1, 2), 0);
+    assert_eq!(ic_instructions_accept(steps), 0);
+    let mut gives: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_instructions_finish(steps, &mut gives);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    assert_eq!(ic_program_outputs(gives), 0b10);
+    // An output that is none fails the finish.
+    assert_eq!(ic_instructions_write_output(steps, 16, 2), 0);
+    let ret = ic_instructions_finish(steps, &mut refused);
+    assert_eq!(ret, IC_ERROR_BAD_PROGRAM);
+    ic_instructions_free(steps);
+    assert_eq!(ic_apid_conn_set_scan_program(conn, scan, gives), 0);
+    assert_eq!(ic_apid_conn_start_scan(conn, scan, &args), 0);
+    let mut given: i64 = -1;
+    assert!(!ic_apid_scan_output(conn, scan, 1, &mut given));
+    let mut ids: Vec<i64> = Vec::new();
+    loop {
+      let ret = ic_apid_conn_next_row(conn, scan, &mut more);
+      assert_eq!(ret, 0, "next row: {}", message(ret));
+      if !more {
+        break;
+      }
+      let row = ic_apid_scan_row(conn, scan, &mut len);
+      let found: i64 = get(rec, row, len, id).parse().expect("an id");
+      let held: i64 = get(rec, row, len, val).parse().expect("a val");
+      assert!(ic_apid_scan_output(conn, scan, 1, &mut given));
+      assert_eq!(given, held + 5, "id {}", found);
+      assert!(!ic_apid_scan_output(conn, scan, 0, &mut given));
+      assert!(ic_apid_scan_output(conn, scan, 1, std::ptr::null_mut()));
+      ids.push(found);
+    }
+    ids.sort();
+    let mut expect: Vec<i64> = Vec::new();
+    let found = mysql(&format!(
+      "SELECT id FROM {}.capi_prog WHERE id >= 5 ORDER BY id",
+      IC_IT_DB
+    ))
+    .expect("the ids");
+    for text in found.split_whitespace() {
+      expect.push(text.parse().expect("an id"));
+    }
+    assert!(expect.len() >= 5);
+    assert_eq!(ids, expect, "the rows with outputs");
+    ic_program_free(gives);
+    assert_eq!(ic_apid_conn_set_scan_program(conn, scan, filter), 0);
+    ic_program_free(compared);
+
     // WHERE val < input 0, val = val + 1, on an update of row 3.
     assert_eq!(ic_program_builder_create(table, &mut builder), 0);
     let column = ic_program_column(builder, val);
@@ -1747,9 +2114,13 @@ fn c_api_programs_filter_scans_guard_updates_and_count() {
     let one = ic_program_integer(builder, 1);
     let sum = ic_program_add(builder, column, one);
     assert_eq!(ic_program_assign(builder, val, sum), 0);
+    // Output 2 = the val the row had.
+    assert_eq!(ic_program_output(builder, 2, column), 0);
     let mut guard: *mut IcProgram = std::ptr::null_mut();
     assert_eq!(ic_program_builder_finish(builder, below, &mut guard), 0);
     assert!(ic_program_writes(guard));
+    assert_eq!(ic_program_outputs(guard), 0b100);
+    assert_eq!(ic_program_outputs(std::ptr::null()), 0);
     ic_program_builder_free(builder);
     let mut query: IcQueryId = 0;
     assert_eq!(
@@ -1792,6 +2163,15 @@ fn c_api_programs_filter_scans_guard_updates_and_count() {
         ic_apid_transaction_error(conn, trans),
       ];
       assert!(seen.contains(&error), "below {}: {:?}", limit, seen);
+      // The update that passed has its output; the one refused none.
+      let mut given: i64 = -1;
+      let has = ic_apid_query_output(conn, query, 2, &mut given);
+      assert_eq!(has, error == 0, "below {}", limit);
+      if has {
+        assert_eq!(given, 30);
+      }
+      assert!(!ic_apid_query_output(conn, query, 3, &mut given));
+      assert!(!ic_apid_query_output(conn, query, 16, &mut given));
       let mut done: IcQueryId = 0;
       while ic_apid_conn_get_next_executed_query(conn, &mut done) {}
       assert_eq!(ic_apid_conn_close_transaction(conn, trans), 0);
@@ -1801,6 +2181,505 @@ fn c_api_programs_filter_scans_guard_updates_and_count() {
       ));
       assert_eq!(seen_sql, Some(after.to_string()), "below {}", limit);
     }
+
+    // Checks, with codes of the application's own: unless val < input 0
+    // refuse with 6001, unless val > input 1 with 6002; val = val + 1.
+    assert_eq!(ic_program_builder_create(table, &mut builder), 0);
+    let column = ic_program_column(builder, val);
+    let high = ic_program_input(builder, 0);
+    let low = ic_program_input(builder, 1);
+    let below = ic_program_compare(builder, IC_CMP_LT, column, high);
+    let above = ic_program_compare(builder, IC_CMP_GT, column, low);
+    assert_eq!(ic_program_refuse_unless(builder, below, 6001), 0);
+    assert_eq!(ic_program_refuse_unless(builder, above, 6002), 0);
+    // A check the other way round, which no row gets to: one with a
+    // val below input 1 has missed the check before.
+    let under = ic_program_compare(builder, IC_CMP_LT, column, low);
+    assert_eq!(ic_program_refuse_if(builder, under, 6003), 0);
+    let one = ic_program_integer(builder, 1);
+    let sum = ic_program_add(builder, column, one);
+    assert_eq!(ic_program_assign(builder, val, sum), 0);
+    let mut checks: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_program_builder_finish_no_condition(builder, &mut checks);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    // A code that is not the application's fails the finish, and a null
+    // builder takes no check.
+    assert_eq!(
+      ic_program_refuse_unless(builder, below, IC_NDB_ERROR_CONDITION as u32),
+      0
+    );
+    let ret = ic_program_builder_finish_no_condition(builder, &mut refused);
+    assert_eq!(ret, IC_ERROR_BAD_PROGRAM);
+    assert_eq!(
+      ic_program_refuse_unless(std::ptr::null_mut(), below, 6001),
+      IC_ERROR_NULL_POINTER
+    );
+    assert_eq!(
+      ic_program_refuse_if(std::ptr::null_mut(), below, 6001),
+      IC_ERROR_NULL_POINTER
+    );
+    ic_program_builder_free(builder);
+    // A scan refuses the program, and keeps its filter.
+    assert_eq!(
+      ic_apid_conn_set_scan_program(conn, scan, checks),
+      IC_ERROR_NOT_SUPPORTED
+    );
+    assert_eq!(ic_apid_query_set_program(conn, query, checks), 0);
+    // Row 3's val is 31. Where the update aborts on error its
+    // transaction rolls back and says the code of the first check
+    // missed; where it ignores errors it fails alone with that code.
+    for (high, low, ignore, error, state, after) in [
+      (20, 0, false, 6001, IC_COMMIT_STATE_ROLLED_BACK, "31"),
+      (40, 35, false, 6002, IC_COMMIT_STATE_ROLLED_BACK, "31"),
+      (20, 35, false, 6001, IC_COMMIT_STATE_ROLLED_BACK, "31"),
+      (20, 0, true, 6001, IC_COMMIT_STATE_COMMITTED, "31"),
+      (40, 35, true, 6002, IC_COMMIT_STATE_COMMITTED, "31"),
+      (40, 0, false, 0, IC_COMMIT_STATE_COMMITTED, "32"),
+    ] {
+      let what = format!("below {}, above {}, ignore {}", high, low, ignore);
+      assert_eq!(ic_apid_query_set_input(conn, query, 0, high), 0);
+      assert_eq!(ic_apid_query_set_input(conn, query, 1, low), 0);
+      write.abort_option = if ignore {
+        IC_IGNORE_ERROR
+      } else {
+        IC_ABORT_DEFAULT
+      };
+      let hint = ic_apid_conn_hint_for_key(conn, table, key_rec, key, len);
+      let mut trans: IcTransId = 0;
+      assert_eq!(
+        ic_apid_conn_start_transaction(conn, hint, table, &mut trans),
+        0
+      );
+      let ret = ic_apid_conn_write_key(conn, query, trans, &write);
+      assert_eq!(ret, 0, "define: {}", message(ret));
+      assert_eq!(ic_apid_conn_commit_transaction(conn, trans), 0);
+      assert_eq!(finish(conn, trans), state, "{}", what);
+      let query_error = ic_apid_query_error(conn, query);
+      let seen = [query_error, ic_apid_transaction_error(conn, trans)];
+      assert!(seen.contains(&error), "{}: {:?}", what, seen);
+      if ignore {
+        assert_eq!(query_error, error, "{}", what);
+      }
+      let mut done: IcQueryId = 0;
+      while ic_apid_conn_get_next_executed_query(conn, &mut done) {}
+      assert_eq!(ic_apid_conn_close_transaction(conn, trans), 0);
+      let seen_sql = mysql(&format!(
+        "SELECT val FROM {}.capi_prog WHERE id = 3",
+        IC_IT_DB
+      ));
+      assert_eq!(seen_sql, Some(after.to_string()), "{}", what);
+    }
+
+    // The first code of the application's own is 6000, the first of
+    // the range NDB keeps for applications: a check may refuse with it,
+    // and the update fails with it. The library's own code for a missed
+    // condition is outside that range.
+    assert_eq!(IC_NDB_ERROR_OWN_FIRST, 6000);
+    assert_eq!(IC_NDB_ERROR_CONDITION, 7500);
+    assert_eq!(ic_program_builder_create(table, &mut builder), 0);
+    let column = ic_program_column(builder, val);
+    let high = ic_program_input(builder, 0);
+    let below = ic_program_compare(builder, IC_CMP_LT, column, high);
+    assert_eq!(
+      ic_program_refuse_unless(builder, below, IC_NDB_ERROR_OWN_FIRST as u32),
+      0
+    );
+    let mut first: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_program_builder_finish_no_condition(builder, &mut first);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    ic_program_builder_free(builder);
+    assert_eq!(ic_apid_query_set_program(conn, query, first), 0);
+    assert_eq!(ic_apid_query_set_input(conn, query, 0, 20), 0);
+    for (option, state) in [
+      (IC_IGNORE_ERROR, IC_COMMIT_STATE_COMMITTED),
+      (IC_ABORT_DEFAULT, IC_COMMIT_STATE_ROLLED_BACK),
+    ] {
+      write.abort_option = option;
+      let hint = ic_apid_conn_hint_for_key(conn, table, key_rec, key, len);
+      let mut trans: IcTransId = 0;
+      assert_eq!(
+        ic_apid_conn_start_transaction(conn, hint, table, &mut trans),
+        0
+      );
+      let ret = ic_apid_conn_write_key(conn, query, trans, &write);
+      assert_eq!(ret, 0, "define: {}", message(ret));
+      assert_eq!(ic_apid_conn_commit_transaction(conn, trans), 0);
+      assert_eq!(finish(conn, trans), state, "option {}", option);
+      let query_error = ic_apid_query_error(conn, query);
+      let seen = [query_error, ic_apid_transaction_error(conn, trans)];
+      assert!(seen.contains(&6000), "option {}: {:?}", option, seen);
+      let mut done: IcQueryId = 0;
+      while ic_apid_conn_get_next_executed_query(conn, &mut done) {}
+      assert_eq!(ic_apid_conn_close_transaction(conn, trans), 0);
+    }
+    assert_eq!(ic_apid_query_set_program(conn, query, checks), 0);
+    ic_program_free(first);
+    // A program written an instruction at a time, with a loop: val is
+    // added 1 to input 0 times, and a negative count refused with 6001.
+    let mut steps: *mut IcInstructionBuilder = std::ptr::null_mut();
+    assert_eq!(ic_instructions_create(table, &mut steps), 0);
+    let again = ic_instructions_label(steps);
+    let done = ic_instructions_label(steps);
+    let negative = ic_instructions_label(steps);
+    assert_eq!(ic_instructions_read_column(steps, 0, val), 0);
+    assert_eq!(ic_instructions_read_input(steps, 1, 0), 0);
+    assert_eq!(ic_instructions_set_integer(steps, 2, 0), 0);
+    assert_eq!(ic_instructions_jump_if(steps, IC_CMP_LT, 1, 2, negative), 0);
+    assert_eq!(ic_instructions_place(steps, again), 0);
+    assert_eq!(ic_instructions_jump_if(steps, IC_CMP_GE, 2, 1, done), 0);
+    assert_eq!(ic_instructions_add_integer(steps, 0, 0, 1), 0);
+    assert_eq!(ic_instructions_add_integer(steps, 2, 2, 1), 0);
+    assert_eq!(ic_instructions_jump(steps, again), 0);
+    assert_eq!(ic_instructions_place(steps, done), 0);
+    assert_eq!(ic_instructions_write_column(steps, val, 0), 0);
+    assert_eq!(ic_instructions_accept(steps), 0);
+    assert_eq!(ic_instructions_place(steps, negative), 0);
+    assert_eq!(ic_instructions_refuse_with(steps, 6001), 0);
+    let mut looped: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_instructions_finish(steps, &mut looped);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    assert!(ic_program_writes(looped));
+    assert_eq!(ic_program_inputs(looped), 1);
+    // An unknown comparison fails the finish; a null builder takes
+    // nothing and gives no label.
+    assert_eq!(ic_instructions_jump_if(steps, 99, 1, 2, done), 0);
+    let ret = ic_instructions_finish(steps, &mut refused);
+    assert_eq!(ret, IC_ERROR_BAD_PROGRAM);
+    ic_instructions_free(steps);
+    let none: *mut IcInstructionBuilder = std::ptr::null_mut();
+    assert_eq!(ic_instructions_accept(none), IC_ERROR_NULL_POINTER);
+    assert_eq!(ic_instructions_label(none), IC_PROGRAM_NONE);
+    assert_eq!(
+      ic_instructions_finish(none, &mut refused),
+      IC_ERROR_NULL_POINTER
+    );
+    ic_instructions_free(none);
+    // It has a code of its own: a scan refuses it.
+    assert_eq!(
+      ic_apid_conn_set_scan_program(conn, scan, looped),
+      IC_ERROR_NOT_SUPPORTED
+    );
+    assert_eq!(ic_apid_query_set_program(conn, query, looped), 0);
+    // Row 3's val is 32: five turns make it 37, a negative count is
+    // refused with the program's code, and a hundred thousand turns
+    // are more than the data node runs.
+    write.abort_option = IC_ABORT_DEFAULT;
+    for (turns, error, state, after) in [
+      (5, 0, IC_COMMIT_STATE_COMMITTED, "37"),
+      (-1, 6001, IC_COMMIT_STATE_ROLLED_BACK, "37"),
+      (
+        100_000,
+        IC_NDB_ERROR_PROGRAM_TOO_LONG,
+        IC_COMMIT_STATE_ROLLED_BACK,
+        "37",
+      ),
+      (0, 0, IC_COMMIT_STATE_COMMITTED, "37"),
+    ] {
+      assert_eq!(ic_apid_query_set_input(conn, query, 0, turns), 0);
+      let hint = ic_apid_conn_hint_for_key(conn, table, key_rec, key, len);
+      let mut trans: IcTransId = 0;
+      assert_eq!(
+        ic_apid_conn_start_transaction(conn, hint, table, &mut trans),
+        0
+      );
+      let ret = ic_apid_conn_write_key(conn, query, trans, &write);
+      assert_eq!(ret, 0, "define: {}", message(ret));
+      assert_eq!(ic_apid_conn_commit_transaction(conn, trans), 0);
+      assert_eq!(finish(conn, trans), state, "{} turns", turns);
+      let seen = [
+        ic_apid_query_error(conn, query),
+        ic_apid_transaction_error(conn, trans),
+      ];
+      assert!(seen.contains(&error), "{} turns: {:?}", turns, seen);
+      let mut done: IcQueryId = 0;
+      while ic_apid_conn_get_next_executed_query(conn, &mut done) {}
+      assert_eq!(ic_apid_conn_close_transaction(conn, trans), 0);
+      let seen_sql = mysql(&format!(
+        "SELECT val FROM {}.capi_prog WHERE id = 3",
+        IC_IT_DB
+      ));
+      assert_eq!(seen_sql, Some(after.to_string()), "{} turns", turns);
+    }
+    // Bitwise values: val = ((val XOR input 0) AND 0xFF) OR (1 << 9),
+    // with every bit inverted twice over. Row 3's val is 37.
+    assert_eq!(ic_program_builder_create(table, &mut builder), 0);
+    let column = ic_program_column(builder, val);
+    let with = ic_program_input(builder, 0);
+    let mixed = ic_program_bit_xor(builder, column, with);
+    let byte = ic_program_integer(builder, 0xFF);
+    let low = ic_program_bit_and(builder, mixed, byte);
+    let one = ic_program_integer(builder, 1);
+    let nine = ic_program_integer(builder, 9);
+    let high = ic_program_shift_left(builder, one, nine);
+    let both = ic_program_bit_or(builder, low, high);
+    let inverted = ic_program_bit_not(builder, both);
+    let back = ic_program_bit_not(builder, inverted);
+    let two = ic_program_integer(builder, 2);
+    let halved = ic_program_shift_right(builder, back, two);
+    assert_ne!(halved, IC_PROGRAM_NONE);
+    assert_eq!(ic_program_assign(builder, val, halved), 0);
+    let mut bits: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_program_builder_finish_no_condition(builder, &mut bits);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    assert_eq!(
+      ic_program_bit_and(std::ptr::null_mut(), column, with),
+      IC_PROGRAM_NONE
+    );
+    ic_program_builder_free(builder);
+    // The same with instructions, on registers: val = (val AND 0xF0)
+    // shifted right by 4, XOR 1, OR input 0 shifted left by 8.
+    let mut steps: *mut IcInstructionBuilder = std::ptr::null_mut();
+    assert_eq!(ic_instructions_create(table, &mut steps), 0);
+    assert_eq!(ic_instructions_read_column(steps, 0, val), 0);
+    assert_eq!(ic_instructions_bit_and_integer(steps, 0, 0, 0xF0), 0);
+    assert_eq!(ic_instructions_shift_right_integer(steps, 0, 0, 4), 0);
+    assert_eq!(ic_instructions_bit_xor_integer(steps, 0, 0, 1), 0);
+    assert_eq!(ic_instructions_read_input(steps, 1, 0), 0);
+    assert_eq!(ic_instructions_set_integer(steps, 2, 8), 0);
+    assert_eq!(ic_instructions_shift_left(steps, 1, 1, 2), 0);
+    assert_eq!(ic_instructions_bit_or(steps, 0, 0, 1), 0);
+    assert_eq!(ic_instructions_bit_not(steps, 3, 0), 0);
+    assert_eq!(ic_instructions_bit_not(steps, 3, 3), 0);
+    assert_eq!(ic_instructions_bit_and(steps, 0, 0, 3), 0);
+    assert_eq!(ic_instructions_bit_xor(steps, 3, 3, 3), 0);
+    assert_eq!(ic_instructions_bit_or_integer(steps, 3, 3, 0), 0);
+    assert_eq!(ic_instructions_shift_left_integer(steps, 3, 3, 1), 0);
+    assert_eq!(ic_instructions_shift_right(steps, 3, 3, 2), 0);
+    assert_eq!(ic_instructions_write_column(steps, val, 0), 0);
+    assert_eq!(ic_instructions_accept(steps), 0);
+    let mut bit_steps: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_instructions_finish(steps, &mut bit_steps);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    // A shift by 64 bits fails the finish.
+    assert_eq!(ic_instructions_shift_left_integer(steps, 0, 0, 64), 0);
+    let ret = ic_instructions_finish(steps, &mut refused);
+    assert_eq!(ret, IC_ERROR_BAD_PROGRAM);
+    ic_instructions_free(steps);
+    // 37 XOR 6 is 35, with bit 9 it is 547, and shifted right 136;
+    // then 0x80 of 136 shifted is 8, XOR 1 is 9, with 3 << 8 it is 777.
+    for (program, with, after) in [(bits, 6, "136"), (bit_steps, 3, "777")] {
+      assert_eq!(ic_apid_query_set_program(conn, query, program), 0);
+      assert_eq!(ic_apid_query_set_input(conn, query, 0, with), 0);
+      let hint = ic_apid_conn_hint_for_key(conn, table, key_rec, key, len);
+      let mut trans: IcTransId = 0;
+      assert_eq!(
+        ic_apid_conn_start_transaction(conn, hint, table, &mut trans),
+        0
+      );
+      let ret = ic_apid_conn_write_key(conn, query, trans, &write);
+      assert_eq!(ret, 0, "define: {}", message(ret));
+      assert_eq!(ic_apid_conn_commit_transaction(conn, trans), 0);
+      assert_eq!(finish(conn, trans), IC_COMMIT_STATE_COMMITTED);
+      let mut done: IcQueryId = 0;
+      while ic_apid_conn_get_next_executed_query(conn, &mut done) {}
+      assert_eq!(ic_apid_conn_close_transaction(conn, trans), 0);
+      let seen_sql = mysql(&format!(
+        "SELECT val FROM {}.capi_prog WHERE id = 3",
+        IC_IT_DB
+      ));
+      assert_eq!(seen_sql, Some(after.to_string()));
+    }
+    // Arithmetic: val = ((val × input 0) ÷ 7) with what is over of
+    // val ÷ 10 added. Row 3's val is 777 now.
+    assert_eq!(ic_program_builder_create(table, &mut builder), 0);
+    let column = ic_program_column(builder, val);
+    let with = ic_program_input(builder, 0);
+    let product = ic_program_multiply(builder, column, with);
+    let seven = ic_program_integer(builder, 7);
+    let share = ic_program_divide(builder, product, seven);
+    let ten = ic_program_integer(builder, 10);
+    let over = ic_program_remainder(builder, column, ten);
+    let sum = ic_program_add(builder, share, over);
+    assert_ne!(sum, IC_PROGRAM_NONE);
+    assert_eq!(ic_program_assign(builder, val, sum), 0);
+    let mut math: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_program_builder_finish_no_condition(builder, &mut math);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    assert_eq!(
+      ic_program_multiply(std::ptr::null_mut(), column, with),
+      IC_PROGRAM_NONE
+    );
+    ic_program_builder_free(builder);
+    // A division by an integer of 0 fails the finish.
+    assert_eq!(ic_program_builder_create(table, &mut builder), 0);
+    let column = ic_program_column(builder, val);
+    let zero = ic_program_integer(builder, 0);
+    let none = ic_program_divide(builder, column, zero);
+    assert_eq!(ic_program_assign(builder, val, none), 0);
+    let ret = ic_program_builder_finish_no_condition(builder, &mut refused);
+    assert_eq!(ret, IC_ERROR_BAD_PROGRAM);
+    ic_program_builder_free(builder);
+    // The same with instructions, on registers: val = (val × 3) ÷ 2,
+    // with what is over of val ÷ input 0 added, and then what is over
+    // of all that ÷ 1000, × input 0, ÷ input 0.
+    assert_eq!(ic_instructions_create(table, &mut steps), 0);
+    assert_eq!(ic_instructions_read_column(steps, 0, val), 0);
+    assert_eq!(ic_instructions_read_input(steps, 1, 0), 0);
+    assert_eq!(ic_instructions_multiply_integer(steps, 2, 0, 3), 0);
+    assert_eq!(ic_instructions_divide_integer(steps, 2, 2, 2), 0);
+    assert_eq!(ic_instructions_remainder(steps, 3, 0, 1), 0);
+    assert_eq!(ic_instructions_add(steps, 2, 2, 3), 0);
+    assert_eq!(ic_instructions_remainder_integer(steps, 2, 2, 1000), 0);
+    assert_eq!(ic_instructions_multiply(steps, 2, 2, 1), 0);
+    assert_eq!(ic_instructions_divide(steps, 2, 2, 1), 0);
+    assert_eq!(ic_instructions_write_column(steps, val, 2), 0);
+    assert_eq!(ic_instructions_accept(steps), 0);
+    let mut math_steps: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_instructions_finish(steps, &mut math_steps);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    // A division by 0 in the instruction fails the finish.
+    assert_eq!(ic_instructions_divide_integer(steps, 0, 0, 0), 0);
+    let ret = ic_instructions_finish(steps, &mut refused);
+    assert_eq!(ret, IC_ERROR_BAD_PROGRAM);
+    ic_instructions_free(steps);
+    // 777 × 5 ÷ 7 is 555, and 7 over makes 562; then 562 × 3 ÷ 2 is
+    // 843, and 562 over 9 is 4, which makes 847.
+    for (program, with, after) in [(math, 5, "562"), (math_steps, 9, "847")] {
+      assert_eq!(ic_apid_query_set_program(conn, query, program), 0);
+      assert_eq!(ic_apid_query_set_input(conn, query, 0, with), 0);
+      let hint = ic_apid_conn_hint_for_key(conn, table, key_rec, key, len);
+      let mut trans: IcTransId = 0;
+      assert_eq!(
+        ic_apid_conn_start_transaction(conn, hint, table, &mut trans),
+        0
+      );
+      let ret = ic_apid_conn_write_key(conn, query, trans, &write);
+      assert_eq!(ret, 0, "define: {}", message(ret));
+      assert_eq!(ic_apid_conn_commit_transaction(conn, trans), 0);
+      assert_eq!(finish(conn, trans), IC_COMMIT_STATE_COMMITTED);
+      let mut done: IcQueryId = 0;
+      while ic_apid_conn_get_next_executed_query(conn, &mut done) {}
+      assert_eq!(ic_apid_conn_close_transaction(conn, trans), 0);
+      let seen_sql = mysql(&format!(
+        "SELECT val FROM {}.capi_prog WHERE id = 3",
+        IC_IT_DB
+      ));
+      assert_eq!(seen_sql, Some(after.to_string()));
+    }
+    // Memory, by instructions. Row 3's tag is tag3, kept as a length
+    // byte and four characters, which a read puts 4 bytes after its
+    // place: the 3 is at 8. It is copied, stored and loaded again, and
+    // with the tag's size, 5, written into val as four bytes; then !?
+    // is appended to the tag.
+    assert_eq!(ic_instructions_create(table, &mut steps), 0);
+    let yes = ic_instructions_label(steps);
+    assert_eq!(ic_instructions_set_integer(steps, 0, 0), 0);
+    assert_eq!(ic_instructions_read_column_to_memory(steps, tag, 0, 1), 0);
+    assert_eq!(ic_instructions_load(steps, IC_MEMORY_U8, 2, 8), 0);
+    let ret = ic_instructions_jump_if_integer(steps, IC_CMP_GT, 2, 50, yes);
+    assert_eq!(ret, 0);
+    assert_eq!(ic_instructions_refuse(steps), 0);
+    assert_eq!(ic_instructions_place(steps, yes), 0);
+    assert_eq!(ic_instructions_copy(steps, 3, 2), 0);
+    assert_eq!(ic_instructions_store(steps, IC_MEMORY_U8, 100, 3), 0);
+    assert_eq!(ic_instructions_set_integer(steps, 4, 100), 0);
+    assert_eq!(ic_instructions_load_at(steps, IC_MEMORY_U8, 5, 4), 0);
+    assert_eq!(ic_instructions_store_at(steps, IC_MEMORY_U8, 4, 5), 0);
+    assert_eq!(ic_instructions_store_register(steps, 104, 1), 0);
+    assert_eq!(ic_instructions_load(steps, IC_MEMORY_I64, 6, 104), 0);
+    assert_eq!(ic_instructions_set_integer(steps, 4, 112), 0);
+    assert_eq!(ic_instructions_store_size(steps, 4, 6), 0);
+    assert_eq!(ic_instructions_load_size(steps, 6, 4), 0);
+    assert_eq!(ic_instructions_set_integer(steps, 7, 2), 0);
+    assert_eq!(ic_instructions_zero_memory(steps, 4, 7), 0);
+    // 51 and 5 are 56: one byte of val, the others zeroed.
+    assert_eq!(ic_instructions_add(steps, 5, 5, 6), 0);
+    assert_eq!(ic_instructions_set_integer(steps, 4, 48), 0);
+    assert_eq!(ic_instructions_set_integer(steps, 6, 8), 0);
+    assert_eq!(ic_instructions_zero_memory(steps, 4, 6), 0);
+    assert_eq!(ic_instructions_store(steps, IC_MEMORY_U8, 52, 5), 0);
+    assert_eq!(ic_instructions_set_integer(steps, 6, 4), 0);
+    assert_eq!(
+      ic_instructions_write_column_from_memory(steps, val, 4, 6),
+      0
+    );
+    // A part of the tag: its first two bytes.
+    assert_eq!(ic_instructions_set_integer(steps, 4, 200), 0);
+    assert_eq!(ic_instructions_set_integer(steps, 6, 0), 0);
+    assert_eq!(ic_instructions_set_integer(steps, 7, 2), 0);
+    assert_eq!(ic_instructions_read_column_part(steps, tag, 4, 6, 7, 7), 0);
+    // The append: a length byte and the two characters, 8 bytes after
+    // the place.
+    let more = b"\x02!?";
+    assert_eq!(ic_instructions_set_integer(steps, 4, 16), 0);
+    assert_eq!(ic_instructions_set_integer(steps, 7, 24), 0);
+    let ret =
+      ic_instructions_copy_to_memory(steps, 7, 6, more.as_ptr(), more.len());
+    assert_eq!(ret, 0);
+    assert_eq!(
+      ic_instructions_append_column_from_memory(steps, tag, 4, 6),
+      0
+    );
+    assert_eq!(ic_instructions_accept(steps), 0);
+    let mut memory: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_instructions_finish(steps, &mut memory);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    assert!(ic_program_writes(memory));
+    // No bytes, an unknown width and an integer too great for the
+    // instruction.
+    assert_eq!(
+      ic_instructions_copy_to_memory(steps, 7, 6, std::ptr::null(), 0),
+      IC_ERROR_NULL_POINTER
+    );
+    assert_eq!(ic_instructions_load(steps, 9, 0, 0), 0);
+    let ret = ic_instructions_finish(steps, &mut refused);
+    assert_eq!(ret, IC_ERROR_BAD_PROGRAM);
+    ic_instructions_free(steps);
+    assert_eq!(ic_instructions_create(table, &mut steps), 0);
+    let to = ic_instructions_label(steps);
+    let ret = ic_instructions_jump_if_integer(steps, IC_CMP_EQ, 0, 64, to);
+    assert_eq!(ret, 0);
+    assert_eq!(ic_instructions_place(steps, to), 0);
+    assert_eq!(ic_instructions_accept(steps), 0);
+    let ret = ic_instructions_finish(steps, &mut refused);
+    assert_eq!(ret, IC_ERROR_BAD_PROGRAM);
+    ic_instructions_free(steps);
+    // A T written over the tag's first character, which is its byte 1.
+    assert_eq!(ic_instructions_create(table, &mut steps), 0);
+    let over = b"T";
+    assert_eq!(ic_instructions_set_integer(steps, 4, 32), 0);
+    assert_eq!(ic_instructions_set_integer(steps, 7, 40), 0);
+    let ret =
+      ic_instructions_copy_to_memory(steps, 7, 6, over.as_ptr(), over.len());
+    assert_eq!(ret, 0);
+    assert_eq!(ic_instructions_set_integer(steps, 7, 1), 0);
+    assert_eq!(ic_instructions_write_column_part(steps, tag, 4, 6, 7), 0);
+    assert_eq!(ic_instructions_accept(steps), 0);
+    let mut patch: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_instructions_finish(steps, &mut patch);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    ic_instructions_free(steps);
+    for (program, after) in [(memory, "56\ttag3!?"), (patch, "56\tTag3!?")] {
+      assert_eq!(ic_apid_query_set_program(conn, query, program), 0);
+      let hint = ic_apid_conn_hint_for_key(conn, table, key_rec, key, len);
+      let mut trans: IcTransId = 0;
+      assert_eq!(
+        ic_apid_conn_start_transaction(conn, hint, table, &mut trans),
+        0
+      );
+      let ret = ic_apid_conn_write_key(conn, query, trans, &write);
+      assert_eq!(ret, 0, "define: {}", message(ret));
+      assert_eq!(ic_apid_conn_commit_transaction(conn, trans), 0);
+      let state = finish(conn, trans);
+      let said = ic_apid_query_error(conn, query);
+      assert_eq!(state, IC_COMMIT_STATE_COMMITTED, "{}", said);
+      let mut done: IcQueryId = 0;
+      while ic_apid_conn_get_next_executed_query(conn, &mut done) {}
+      assert_eq!(ic_apid_conn_close_transaction(conn, trans), 0);
+      let seen_sql = mysql(&format!(
+        "SELECT val, tag FROM {}.capi_prog WHERE id = 3",
+        IC_IT_DB
+      ));
+      assert_eq!(seen_sql, Some(after.to_string()));
+    }
+    ic_program_free(patch);
+    ic_program_free(memory);
+    assert_eq!(ic_apid_query_set_program(conn, query, checks), 0);
+    ic_program_free(math_steps);
+    ic_program_free(math);
+    ic_program_free(bit_steps);
+    ic_program_free(bits);
+    ic_program_free(looped);
 
     // cnt = cnt + input 0 through an executor, cnt read back after.
     assert_eq!(ic_program_builder_create(table, &mut builder), 0);
@@ -1884,12 +2763,552 @@ fn c_api_programs_filter_scans_guard_updates_and_count() {
     ic_apid_submitter_free(submitter);
     ic_apid_executor_free(executor);
     ic_program_free(counter);
+    ic_program_free(checks);
     ic_program_free(guard);
     ic_program_free(filter);
     assert_eq!(ic_apid_query_free(conn, query), 0);
     assert_eq!(ic_apid_scan_free(conn, scan), 0);
     ic_record_free(key_rec);
     ic_record_free(rec);
+    ic_table_def_free(table);
+    ic_apid_conn_free(conn);
+    ic_apid_global_free(global);
+  }
+}
+
+// ---- a program on a write ----
+
+/// Make and fill the `capi_wr` table: ids 1 to 5, val ten times the
+/// id, and n its default 7.
+fn setup_capi_wr_table() -> Option<()> {
+  mysql(&format!(
+    "CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.capi_wr;
+     CREATE TABLE {db}.capi_wr (
+       id INT NOT NULL PRIMARY KEY, val INT, n INT NOT NULL DEFAULT 7
+     ) ENGINE=NDB;
+     INSERT INTO {db}.capi_wr (id, val) VALUES
+       (1, 10), (2, 20), (3, 30), (4, 40), (5, 50);",
+    db = IC_IT_DB
+  ))?;
+  Some(())
+}
+
+/// Row `id` of `capi_wr` as MySQL has it: val and n.
+fn capi_wr_row(id: i64) -> Option<String> {
+  mysql(&format!(
+    "SELECT IFNULL(val, 'NULL'), n FROM {}.capi_wr WHERE id = {}",
+    IC_IT_DB, id
+  ))
+}
+
+#[test]
+fn c_api_a_write_runs_its_program_on_an_insert_when_asked() {
+  let global = match connect() {
+    Some(global) => global,
+    None => return,
+  };
+  if setup_capi_wr_table().is_none() {
+    // SAFETY: the handle connect made.
+    unsafe { ic_apid_global_free(global) };
+    return;
+  }
+  let db = cs(IC_IT_DB);
+  let table_name = cs("capi_wr");
+  // SAFETY: every handle below is used while alive and freed once;
+  // every pointer is to a local or a row the library gave.
+  unsafe {
+    let mut conn: *mut IcApidConnection = std::ptr::null_mut();
+    assert_eq!(ic_apid_global_create_connection(global, &mut conn), 0);
+    let mut table: *mut IcTableDef = std::ptr::null_mut();
+    let ret = ic_apid_conn_table_bind(
+      conn,
+      db.as_ptr(),
+      table_name.as_ptr(),
+      &mut table,
+    );
+    assert_eq!(ret, 0, "bind: {}", message(ret));
+    let id = field(table, "id");
+    let val = field(table, "val");
+    let mut key_rec: *mut IcRecord = std::ptr::null_mut();
+    assert_eq!(ic_record_create_default(table, &id, 1, &mut key_rec), 0);
+
+    // The counter, an instruction at a time: output 0 the operation's
+    // type; val = input 0 on a new row, val + input 0 on one that was
+    // there.
+    let mut steps: *mut IcInstructionBuilder = std::ptr::null_mut();
+    assert_eq!(ic_instructions_create(table, &mut steps), 0);
+    let is_new = ic_instructions_label(steps);
+    assert_eq!(ic_instructions_load_op_type(steps, 0), 0);
+    assert_eq!(ic_instructions_write_output(steps, 0, 0), 0);
+    assert_eq!(ic_instructions_set_integer(steps, 1, IC_OP_TYPE_INSERT), 0);
+    assert_eq!(ic_instructions_read_input(steps, 2, 0), 0);
+    assert_eq!(ic_instructions_jump_if(steps, IC_CMP_EQ, 0, 1, is_new), 0);
+    assert_eq!(ic_instructions_read_column(steps, 3, val), 0);
+    assert_eq!(ic_instructions_add(steps, 2, 2, 3), 0);
+    assert_eq!(ic_instructions_place(steps, is_new), 0);
+    assert_eq!(ic_instructions_write_column(steps, val, 2), 0);
+    assert_eq!(ic_instructions_accept(steps), 0);
+    let mut counter: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_instructions_finish(steps, &mut counter);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    ic_instructions_free(steps);
+    assert_eq!(
+      ic_instructions_load_op_type(std::ptr::null_mut(), 0),
+      IC_ERROR_NULL_POINTER
+    );
+
+    // The same by conditions.
+    let mut builder: *mut IcProgramBuilder = std::ptr::null_mut();
+    assert_eq!(ic_program_builder_create(table, &mut builder), 0);
+    let column = ic_program_column(builder, val);
+    let given = ic_program_input(builder, 0);
+    let sum = ic_program_add(builder, column, given);
+    let inserts = ic_program_inserts(builder);
+    assert_ne!(inserts, IC_PROGRAM_NONE);
+    let was_there = ic_program_not(builder, inserts);
+    assert_eq!(ic_program_assign_if(builder, val, given, inserts), 0);
+    assert_eq!(ic_program_assign_if(builder, val, sum, was_there), 0);
+    let mut by_conds: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_program_builder_finish_no_condition(builder, &mut by_conds);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    ic_program_builder_free(builder);
+    assert_eq!(ic_program_inserts(std::ptr::null_mut()), IC_PROGRAM_NONE);
+
+    // The write's only value is its key, which a write sends with its
+    // values: the key record lays out both rows.
+    let mut query: IcQueryId = 0;
+    assert_eq!(
+      ic_apid_query_create(conn, table, key_rec, key_rec, &mut query),
+      0
+    );
+    assert_eq!(ic_apid_query_set_input(conn, query, 0, 5), 0);
+    let mut write = std::mem::MaybeUninit::<IcWriteKeyArgs>::uninit();
+    ic_write_key_args_init(
+      write.as_mut_ptr(),
+      std::mem::size_of::<IcWriteKeyArgs>(),
+    );
+    let mut write = write.assume_init();
+    assert_eq!(write.program_on_insert, 0);
+    write.kind = IC_WRITE_KIND_WRITE;
+    let mut len: usize = 0;
+    // Row 2 is there; rows 40 and 42 are made by their programs, and
+    // row 41 without its program, which is not asked to run there.
+    for (program, row, on_insert, output, after) in [
+      (counter, 2, 1, Some(IC_OP_TYPE_UPDATE), "25\t7"),
+      (counter, 40, 1, Some(IC_OP_TYPE_INSERT), "5\t7"),
+      (counter, 40, 1, Some(IC_OP_TYPE_UPDATE), "10\t7"),
+      (counter, 41, 0, None, "NULL\t7"),
+      (counter, 41, 0, Some(IC_OP_TYPE_UPDATE), "NULL\t7"),
+      (by_conds, 42, 1, None, "5\t7"),
+      (by_conds, 42, 1, None, "10\t7"),
+    ] {
+      let what = format!("row {}, on insert {}", row, on_insert);
+      assert_eq!(ic_apid_query_set_program(conn, query, program), 0);
+      let text = row.to_string();
+      let key = ic_apid_query_key_row(conn, query, &mut len);
+      put(key_rec, key, len, &[(id, text.as_str())]);
+      let values = ic_apid_query_attr_row(conn, query, &mut len);
+      put(key_rec, values, len, &[(id, text.as_str())]);
+      write.program_on_insert = on_insert;
+      let hint = ic_apid_conn_hint_for_key(conn, table, key_rec, key, len);
+      let mut trans: IcTransId = 0;
+      assert_eq!(
+        ic_apid_conn_start_transaction(conn, hint, table, &mut trans),
+        0
+      );
+      let ret = ic_apid_conn_write_key(conn, query, trans, &write);
+      assert_eq!(ret, 0, "define: {}", message(ret));
+      assert_eq!(ic_apid_conn_commit_transaction(conn, trans), 0);
+      let state = finish(conn, trans);
+      let said = ic_apid_query_error(conn, query);
+      assert_eq!(state, IC_COMMIT_STATE_COMMITTED, "{}: {}", what, said);
+      assert_eq!(said, 0, "{}", what);
+      let mut given: i64 = -1;
+      let has = ic_apid_query_output(conn, query, 0, &mut given);
+      assert_eq!(has, output.is_some(), "{}", what);
+      if let Some(output) = output {
+        assert_eq!(given, output, "{}", what);
+      }
+      let mut done: IcQueryId = 0;
+      while ic_apid_conn_get_next_executed_query(conn, &mut done) {}
+      assert_eq!(ic_apid_conn_close_transaction(conn, trans), 0);
+      assert_eq!(capi_wr_row(row), Some(after.to_string()), "{}", what);
+    }
+
+    // Only a write can ask for its program on an insert.
+    write.kind = IC_WRITE_KIND_UPDATE;
+    write.program_on_insert = 1;
+    let key = ic_apid_query_key_row(conn, query, &mut len);
+    let hint = ic_apid_conn_hint_for_key(conn, table, key_rec, key, len);
+    let mut trans: IcTransId = 0;
+    assert_eq!(
+      ic_apid_conn_start_transaction(conn, hint, table, &mut trans),
+      0
+    );
+    assert_eq!(
+      ic_apid_conn_write_key(conn, query, trans, &write),
+      IC_ERROR_NOT_SUPPORTED
+    );
+    assert_eq!(ic_apid_conn_rollback_transaction(conn, trans), 0);
+    finish(conn, trans);
+    assert_eq!(ic_apid_conn_close_transaction(conn, trans), 0);
+
+    // Through an executor: row 43 is made by the counter, then found.
+    let mut options = std::mem::MaybeUninit::<IcExecutorOptions>::uninit();
+    ic_executor_options_init(
+      options.as_mut_ptr(),
+      std::mem::size_of::<IcExecutorOptions>(),
+    );
+    let options = options.assume_init();
+    let mut executor: *mut IcApidExecutor = std::ptr::null_mut();
+    assert_eq!(ic_apid_executor_start(global, &options, &mut executor), 0);
+    let mut submitter: *mut IcApidSubmitter = std::ptr::null_mut();
+    assert_eq!(ic_apid_executor_submitter(executor, &mut submitter), 0);
+    let mut etable: *mut IcTableDef = std::ptr::null_mut();
+    let ret = ic_apid_submitter_table_bind(
+      submitter,
+      db.as_ptr(),
+      table_name.as_ptr(),
+      &mut etable,
+    );
+    assert_eq!(ret, 0, "bind: {}", message(ret));
+    let mut ekey_rec: *mut IcRecord = std::ptr::null_mut();
+    assert_eq!(ic_record_create_default(etable, &id, 1, &mut ekey_rec), 0);
+    let mut plain: *mut IcOpShape = std::ptr::null_mut();
+    assert_eq!(
+      ic_op_shape_create(etable, ekey_rec, ekey_rec, &mut plain),
+      0
+    );
+    let mut counting: *mut IcOpShape = std::ptr::null_mut();
+    assert_eq!(ic_op_shape_with_program(plain, counter, &mut counting), 0);
+    let mut request: *mut IcRequest = std::ptr::null_mut();
+    assert_eq!(ic_request_create(&mut request), 0);
+    let mut op: u32 = 0;
+    assert_eq!(
+      ic_request_add_write(request, counting, IC_WRITE_KIND_WRITE, &mut op),
+      0
+    );
+    assert_eq!(ic_request_set_program_on_insert(request, op, 1), 0);
+    assert_eq!(
+      ic_request_set_program_on_insert(request, op + 1, 1),
+      IC_ERROR_NO_SUCH_FIELD
+    );
+    assert_eq!(
+      ic_request_set_program_on_insert(std::ptr::null_mut(), op, 1),
+      IC_ERROR_NULL_POINTER
+    );
+    let row = ic_request_key_row(request, op, &mut len);
+    put(ekey_rec, row, len, &[(id, "43")]);
+    let row = ic_request_attr_row(request, op, &mut len);
+    put(ekey_rec, row, len, &[(id, "43")]);
+    assert_eq!(ic_request_set_input(request, op, 0, 9), 0);
+    for (output, after) in
+      [(IC_OP_TYPE_INSERT, "9\t7"), (IC_OP_TYPE_UPDATE, "18\t7")]
+    {
+      let ret = ic_apid_submitter_execute(submitter, request);
+      assert_eq!(ret, 0, "write: {}", message(ret));
+      assert_eq!(ic_request_op_error(request, op), 0);
+      let mut given: i64 = -1;
+      assert!(ic_request_output(request, op, 0, &mut given));
+      assert_eq!(given, output);
+      assert_eq!(capi_wr_row(43), Some(after.to_string()));
+    }
+
+    ic_request_free(request);
+    ic_op_shape_free(counting);
+    ic_op_shape_free(plain);
+    ic_record_free(ekey_rec);
+    ic_table_def_free(etable);
+    ic_apid_submitter_free(submitter);
+    ic_apid_executor_free(executor);
+    ic_program_free(by_conds);
+    ic_program_free(counter);
+    assert_eq!(ic_apid_query_free(conn, query), 0);
+    ic_record_free(key_rec);
+    ic_table_def_free(table);
+    ic_apid_conn_free(conn);
+    ic_apid_global_free(global);
+  }
+}
+
+// ---- Programs through a unique index ----
+
+/// The table of the test of programs through a unique index, made
+/// afresh: code a hundred times the id and val ten times.
+fn setup_capi_uidx_table() -> Option<()> {
+  mysql(&format!(
+    "CREATE DATABASE IF NOT EXISTS {db};
+     DROP TABLE IF EXISTS {db}.capi_uidx;
+     CREATE TABLE {db}.capi_uidx (
+       id INT NOT NULL PRIMARY KEY,
+       code INT NOT NULL, val INT, note INT NOT NULL,
+       UNIQUE KEY capi_uidx_code (code)
+     ) ENGINE=NDB;
+     INSERT INTO {db}.capi_uidx VALUES
+       (1, 100, 10, 0), (2, 200, 20, 0), (3, 300, 30, 0), (4, 400, 40, 0);",
+    db = IC_IT_DB
+  ))?;
+  Some(())
+}
+
+/// Row `id` of `capi_uidx` as MySQL has it: val and note; nothing for
+/// no row.
+fn capi_uidx_row(id: i64) -> Option<String> {
+  mysql(&format!(
+    "SELECT val, note FROM {}.capi_uidx WHERE id = {}",
+    IC_IT_DB, id
+  ))
+}
+
+#[test]
+fn c_api_updates_and_deletes_through_a_unique_index_run_programs() {
+  let global = match connect() {
+    Some(global) => global,
+    None => return,
+  };
+  if setup_capi_uidx_table().is_none() {
+    // SAFETY: the handle connect made.
+    unsafe { ic_apid_global_free(global) };
+    return;
+  }
+  let db = cs(IC_IT_DB);
+  let table_name = cs("capi_uidx");
+  let index_name = cs("capi_uidx_code$unique");
+  // SAFETY: every handle below is used while alive and freed once;
+  // every pointer is to a local or a row the library gave.
+  unsafe {
+    let mut conn: *mut IcApidConnection = std::ptr::null_mut();
+    assert_eq!(ic_apid_global_create_connection(global, &mut conn), 0);
+    let mut table: *mut IcTableDef = std::ptr::null_mut();
+    let ret = ic_apid_conn_table_bind(
+      conn,
+      db.as_ptr(),
+      table_name.as_ptr(),
+      &mut table,
+    );
+    assert_eq!(ret, 0, "bind: {}", message(ret));
+    let mut index: *mut IcIndexDef = std::ptr::null_mut();
+    let ret = ic_apid_conn_index_bind(
+      conn,
+      db.as_ptr(),
+      index_name.as_ptr(),
+      table_name.as_ptr(),
+      &mut index,
+    );
+    assert_eq!(ret, 0, "index bind: {}", message(ret));
+    let code = field(table, "code");
+    let val = field(table, "val");
+    let note = field(table, "note");
+    let mut key_rec: *mut IcRecord = std::ptr::null_mut();
+    assert_eq!(ic_record_create_default(table, &code, 1, &mut key_rec), 0);
+    let mut note_rec: *mut IcRecord = std::ptr::null_mut();
+    assert_eq!(ic_record_create_default(table, &note, 1, &mut note_rec), 0);
+
+    // Unless val >= input 0 refuse with 6001; output 0 = val as it was;
+    // val = val - input 0.
+    let mut builder: *mut IcProgramBuilder = std::ptr::null_mut();
+    assert_eq!(ic_program_builder_create(table, &mut builder), 0);
+    let held = ic_program_column(builder, val);
+    let amount = ic_program_input(builder, 0);
+    let enough = ic_program_compare(builder, IC_CMP_GE, held, amount);
+    assert_eq!(ic_program_refuse_unless(builder, enough, 6001), 0);
+    assert_eq!(ic_program_output(builder, 0, held), 0);
+    let left = ic_program_subtract(builder, held, amount);
+    assert_eq!(ic_program_assign(builder, val, left), 0);
+    let mut take: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_program_builder_finish_no_condition(builder, &mut take);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    ic_program_builder_free(builder);
+
+    // The condition val = input 0.
+    let mut builder: *mut IcProgramBuilder = std::ptr::null_mut();
+    assert_eq!(ic_program_builder_create(table, &mut builder), 0);
+    let held = ic_program_column(builder, val);
+    let read = ic_program_input(builder, 0);
+    let same_val = ic_program_compare(builder, IC_CMP_EQ, held, read);
+    let mut same: *mut IcProgram = std::ptr::null_mut();
+    let ret = ic_program_builder_finish(builder, same_val, &mut same);
+    assert_eq!(ret, 0, "finish: {}", message(ret));
+    ic_program_builder_free(builder);
+
+    let mut query: IcQueryId = 0;
+    assert_eq!(
+      ic_apid_query_create_unique(conn, index, key_rec, note_rec, &mut query),
+      0
+    );
+    let mut write = std::mem::MaybeUninit::<IcWriteKeyArgs>::uninit();
+    ic_write_key_args_init(
+      write.as_mut_ptr(),
+      std::mem::size_of::<IcWriteKeyArgs>(),
+    );
+    let mut write = write.assume_init();
+    write.abort_option = IC_IGNORE_ERROR;
+    let any = IcTransactionHint {
+      kind: IC_HINT_ANY,
+      value: 0,
+    };
+    let mut len: usize = 0;
+    // An update of row 1 takes 3, one of row 2 asks for too much; a
+    // delete of row 3 misses its condition, and one of row 4 meets it.
+    for (program, kind, key, input, said, output, row, after) in [
+      (
+        take,
+        IC_WRITE_KIND_UPDATE,
+        "100",
+        3,
+        0,
+        Some(10),
+        1,
+        Some("7\t5"),
+      ),
+      (
+        take,
+        IC_WRITE_KIND_UPDATE,
+        "200",
+        50,
+        6001,
+        None,
+        2,
+        Some("20\t0"),
+      ),
+      (
+        same,
+        IC_WRITE_KIND_DELETE,
+        "300",
+        31,
+        IC_NDB_ERROR_NO_SUCH_ROW,
+        None,
+        3,
+        Some("30\t0"),
+      ),
+      (same, IC_WRITE_KIND_DELETE, "400", 40, 0, None, 4, None),
+    ] {
+      let what = format!("code {}", key);
+      assert_eq!(ic_apid_query_set_program(conn, query, program), 0);
+      assert_eq!(ic_apid_query_set_input(conn, query, 0, input), 0);
+      let row_key = ic_apid_query_key_row(conn, query, &mut len);
+      put(key_rec, row_key, len, &[(code, key)]);
+      let values = ic_apid_query_attr_row(conn, query, &mut len);
+      put(note_rec, values, len, &[(note, "5")]);
+      write.kind = kind;
+      let mut trans: IcTransId = 0;
+      assert_eq!(
+        ic_apid_conn_start_transaction(conn, any, table, &mut trans),
+        0
+      );
+      let ret = ic_apid_conn_write_key(conn, query, trans, &write);
+      assert_eq!(ret, 0, "{}: define: {}", what, message(ret));
+      assert_eq!(ic_apid_conn_commit_transaction(conn, trans), 0);
+      let state = finish(conn, trans);
+      assert_eq!(state, IC_COMMIT_STATE_COMMITTED, "{}", what);
+      assert_eq!(ic_apid_query_error(conn, query), said, "{}", what);
+      let mut given: i64 = -1;
+      let has = ic_apid_query_output(conn, query, 0, &mut given);
+      assert_eq!(has, output.is_some(), "{}", what);
+      if let Some(output) = output {
+        assert_eq!(given, output, "{}", what);
+      }
+      let mut done: IcQueryId = 0;
+      while ic_apid_conn_get_next_executed_query(conn, &mut done) {}
+      assert_eq!(ic_apid_conn_close_transaction(conn, trans), 0);
+      let seen = capi_uidx_row(row);
+      let seen = seen.as_deref().filter(|text| !text.is_empty());
+      assert_eq!(seen, after, "{}", what);
+    }
+
+    // A write through an index is refused with a program as without.
+    write.kind = IC_WRITE_KIND_WRITE;
+    let mut trans: IcTransId = 0;
+    assert_eq!(
+      ic_apid_conn_start_transaction(conn, any, table, &mut trans),
+      0
+    );
+    assert_eq!(
+      ic_apid_conn_write_key(conn, query, trans, &write),
+      IC_ERROR_NOT_SUPPORTED
+    );
+    assert_eq!(ic_apid_conn_rollback_transaction(conn, trans), 0);
+    finish(conn, trans);
+    assert_eq!(ic_apid_conn_close_transaction(conn, trans), 0);
+
+    // Through an executor: a shape through the index takes a program.
+    let mut options = std::mem::MaybeUninit::<IcExecutorOptions>::uninit();
+    ic_executor_options_init(
+      options.as_mut_ptr(),
+      std::mem::size_of::<IcExecutorOptions>(),
+    );
+    let options = options.assume_init();
+    let mut executor: *mut IcApidExecutor = std::ptr::null_mut();
+    assert_eq!(ic_apid_executor_start(global, &options, &mut executor), 0);
+    let mut submitter: *mut IcApidSubmitter = std::ptr::null_mut();
+    assert_eq!(ic_apid_executor_submitter(executor, &mut submitter), 0);
+    let mut etable: *mut IcTableDef = std::ptr::null_mut();
+    let ret = ic_apid_submitter_table_bind(
+      submitter,
+      db.as_ptr(),
+      table_name.as_ptr(),
+      &mut etable,
+    );
+    assert_eq!(ret, 0, "bind: {}", message(ret));
+    let mut eindex: *mut IcIndexDef = std::ptr::null_mut();
+    let ret = ic_apid_submitter_index_bind(
+      submitter,
+      db.as_ptr(),
+      index_name.as_ptr(),
+      table_name.as_ptr(),
+      &mut eindex,
+    );
+    assert_eq!(ret, 0, "index bind: {}", message(ret));
+    let mut ekey_rec: *mut IcRecord = std::ptr::null_mut();
+    assert_eq!(ic_record_create_default(etable, &code, 1, &mut ekey_rec), 0);
+    let mut enote_rec: *mut IcRecord = std::ptr::null_mut();
+    assert_eq!(
+      ic_record_create_default(etable, &note, 1, &mut enote_rec),
+      0
+    );
+    let mut plain: *mut IcOpShape = std::ptr::null_mut();
+    assert_eq!(
+      ic_op_shape_create_unique(eindex, ekey_rec, enote_rec, &mut plain),
+      0
+    );
+    let mut taking: *mut IcOpShape = std::ptr::null_mut();
+    assert_eq!(ic_op_shape_with_program(plain, take, &mut taking), 0);
+    let mut request: *mut IcRequest = std::ptr::null_mut();
+    assert_eq!(ic_request_create(&mut request), 0);
+    let mut op: u32 = 0;
+    assert_eq!(
+      ic_request_add_write(request, taking, IC_WRITE_KIND_UPDATE, &mut op),
+      0
+    );
+    let row = ic_request_key_row(request, op, &mut len);
+    put(ekey_rec, row, len, &[(code, "100")]);
+    let row = ic_request_attr_row(request, op, &mut len);
+    put(enote_rec, row, len, &[(note, "6")]);
+    assert_eq!(ic_request_set_input(request, op, 0, 2), 0);
+    let ret = ic_apid_submitter_execute(submitter, request);
+    assert_eq!(ret, 0, "update: {}", message(ret));
+    assert_eq!(ic_request_op_error(request, op), 0);
+    let mut given: i64 = -1;
+    assert!(ic_request_output(request, op, 0, &mut given));
+    assert_eq!(given, 7);
+    assert_eq!(capi_uidx_row(1), Some("5\t6".to_string()));
+
+    ic_request_free(request);
+    ic_op_shape_free(taking);
+    ic_op_shape_free(plain);
+    ic_record_free(enote_rec);
+    ic_record_free(ekey_rec);
+    ic_index_def_free(eindex);
+    ic_table_def_free(etable);
+    ic_apid_submitter_free(submitter);
+    ic_apid_executor_free(executor);
+    ic_program_free(same);
+    ic_program_free(take);
+    assert_eq!(ic_apid_query_free(conn, query), 0);
+    ic_record_free(note_rec);
+    ic_record_free(key_rec);
+    ic_index_def_free(index);
     ic_table_def_free(table);
     ic_apid_conn_free(conn);
     ic_apid_global_free(global);

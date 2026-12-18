@@ -46,7 +46,11 @@ use ic_apid::executor::OpShape;
 use ic_apid::executor::Request;
 use ic_apid::executor::Submitter;
 use ic_apid::index_scan::ScanRange;
+use ic_apid::instructions::InstructionBuilder;
+use ic_apid::instructions::Label;
+use ic_apid::instructions::MemoryWidth;
 use ic_apid::key_op;
+use ic_apid::program::BitTest;
 use ic_apid::program::Cmp;
 use ic_apid::program::Cond;
 use ic_apid::program::Program;
@@ -256,9 +260,48 @@ pub const IC_NDB_ERROR_SCAN_LOCK_TIMEOUT: i32 = 274;
 /// not handed back; temporary (an NDB error).
 pub const IC_NDB_ERROR_SCAN_IDLE: i32 = 296;
 /// The row did not meet the condition of an operation that aborts on
-/// error, which rolls the transaction back (ours, in NDB's range for
-/// programs).
-pub const IC_NDB_ERROR_CONDITION: i32 = 6000;
+/// error, which rolls the transaction back. Ours, and the first of the
+/// block 7500 to 7599 that iClaustron keeps for the codes it has a
+/// data node refuse a row with; no error of NDB's is in it.
+pub const IC_NDB_ERROR_CONDITION: i32 = 7500;
+/// The first of the codes a program's checks may refuse with, the
+/// application's own: `ic_program_refuse_unless` takes a code from this
+/// to `IC_NDB_ERROR_OWN_LAST`, and an operation whose row misses the
+/// check fails with it (NDB's range for programs, 6000 to 6999, all of
+/// it).
+pub const IC_NDB_ERROR_OWN_FIRST: i32 = 6000;
+/// The last of the codes of the application's own.
+pub const IC_NDB_ERROR_OWN_LAST: i32 = 6999;
+/// A program compared a register that was NULL (an NDB error).
+pub const IC_NDB_ERROR_PROGRAM_NULL_REGISTER: i32 = 878;
+/// An operation read an output its program had not written on the way
+/// it took through it (an NDB error).
+pub const IC_NDB_ERROR_PROGRAM_OUTPUT: i32 = 946;
+/// A program ran too long on a row, as a loop that does not end does,
+/// and the data node ended it (an NDB error).
+pub const IC_NDB_ERROR_PROGRAM_TOO_LONG: i32 = 886;
+/// A program shifted by a count of bits that is not 0 to 63 (an NDB
+/// error).
+pub const IC_NDB_ERROR_PROGRAM_SHIFT: i32 = 891;
+/// A program worked out a number that does not fit 64 bits (an NDB
+/// error).
+pub const IC_NDB_ERROR_PROGRAM_OVERFLOW: i32 = 854;
+/// A program divided by 0 (an NDB error).
+pub const IC_NDB_ERROR_PROGRAM_DIVISOR: i32 = 887;
+/// A program named a place that is not in its memory (an NDB error).
+pub const IC_NDB_ERROR_PROGRAM_PLACE: i32 = 877;
+/// A program read or wrote a part of no bytes, or of too many (an NDB
+/// error).
+pub const IC_NDB_ERROR_PROGRAM_PART: i32 = 875;
+/// A program appended to a column of a fixed size (an NDB error).
+pub const IC_NDB_ERROR_PROGRAM_FIXED: i32 = 841;
+/// A program wrote more bytes than the column holds (an NDB error).
+pub const IC_NDB_ERROR_PROGRAM_TOO_BIG: i32 = 842;
+/// A program appended nothing to a column (an NDB error).
+pub const IC_NDB_ERROR_PROGRAM_NOTHING: i32 = 843;
+/// A program appended to a column that is NULL, or its bytes are no
+/// value of the column (an NDB error).
+pub const IC_NDB_ERROR_PROGRAM_BYTES: i32 = 829;
 
 /// A text that is not a connectstring.
 pub const IC_ERROR_PARSE_CONNECTSTRING: i32 = 7056;
@@ -359,8 +402,36 @@ pub const IC_CMP_LE: u32 = 3;
 pub const IC_CMP_GT: u32 = 4;
 /// Greater or equal.
 pub const IC_CMP_GE: u32 = 5;
+
+/// Every bit of the mask is set in the column, in a program's test of
+/// a BIT column's bits.
+pub const IC_BITS_ALL_SET: u32 = 0;
+/// Some bit of the mask is not set in the column.
+pub const IC_BITS_NOT_ALL_SET: u32 = 1;
+/// No bit of the mask is set in the column.
+pub const IC_BITS_NONE_SET: u32 = 2;
+/// Some bit of the mask is set in the column.
+pub const IC_BITS_ANY_SET: u32 = 3;
 /// The inputs an operation gives its program, numbered from 0.
 pub const IC_PROGRAM_INPUTS: u32 = 16;
+/// What `ic_instructions_load_op_type` gives where the row was there.
+pub const IC_OP_TYPE_UPDATE: i64 = 1;
+/// What `ic_instructions_load_op_type` gives where the row is new.
+pub const IC_OP_TYPE_INSERT: i64 = 2;
+/// The registers a program written an instruction at a time has,
+/// numbered from 0.
+pub const IC_PROGRAM_REGISTERS: u32 = 8;
+/// The bytes of memory a program written an instruction at a time
+/// has, numbered from 0.
+pub const IC_PROGRAM_MEMORY: u32 = 65_536;
+/// One byte of memory, unsigned, to or from a register.
+pub const IC_MEMORY_U8: u32 = 0;
+/// Two bytes of memory, unsigned, the low one first.
+pub const IC_MEMORY_U16: u32 = 1;
+/// Four bytes of memory, unsigned.
+pub const IC_MEMORY_U32: u32 = 2;
+/// Eight bytes of memory, signed.
+pub const IC_MEMORY_I64: u32 = 3;
 /// A value or condition a builder could not make, from a null builder or
 /// record or an unknown comparison; using it fails the finish with
 /// `IC_ERROR_BAD_PROGRAM`.
@@ -435,6 +506,12 @@ pub struct IcProgramBuilder {
   _private: [u8; 0],
 }
 
+/// A program being written an instruction at a time over a table, its
+/// labels named by numbers in it (`IC_INSTRUCTION_BUILDER`). Opaque.
+pub struct IcInstructionBuilder {
+  _private: [u8; 0],
+}
+
 /// A compiled program, run by any number of operations, each with its
 /// own inputs (`IC_PROGRAM`). Opaque.
 pub struct IcProgram {
@@ -446,6 +523,9 @@ pub struct IcProgram {
 pub struct IcBlobValues {
   _private: [u8; 0],
 }
+
+/// A label's number in its instruction builder (`IC_PROGRAM_LABEL`).
+pub type IcProgramLabel = u32;
 
 /// A value's id in its program builder (`IC_PROGRAM_VALUE`).
 pub type IcProgramValue = u32;
@@ -608,6 +688,13 @@ pub struct IcWriteKeyArgs {
   pub abort_option: u32,
   /// One of the `IC_BATCH_HINT_*` values.
   pub batch_hint: u32,
+  /// RonDB: not 0 for a write whose program runs on a row the write
+  /// inserts too, filled with its columns' defaults first; with 0, the
+  /// default, only the values are written there and the program is left
+  /// out. Only for `IC_WRITE_KIND_WRITE` with a program. A write whose
+  /// program always assigns a constant (`ic_program_assign`) must set
+  /// it: such a constant is written with the values, program or none.
+  pub program_on_insert: u32,
   /// Called when the query completes, or NULL for the executed list:
   /// an `IC_APID_CALLBACK`.
   pub callback: Option<
@@ -2846,6 +2933,7 @@ pub unsafe extern "C" fn ic_write_key_args_init(
     kind: IC_WRITE_KIND_UPDATE,
     abort_option: IC_ABORT_DEFAULT,
     batch_hint: IC_BATCH_HINT_NONE,
+    program_on_insert: 0,
     callback: None,
     user_ref: std::ptr::null_mut(),
   };
@@ -2957,6 +3045,7 @@ pub unsafe extern "C" fn ic_apid_conn_write_key(
     kind,
     abort_option,
     batch_hint,
+    program_on_insert: given.program_on_insert != 0,
     user_ref: given.user_ref as usize,
     ..WriteKeyArgs::default()
   };
@@ -4245,6 +4334,48 @@ pub unsafe extern "C" fn ic_apid_scan_range_no(
   let found =
     unsafe { on_conn(conn, |c| c.scan_range_no(ScanId::from_u64(scan))) };
   found.unwrap_or(0)
+}
+
+/// Give C an output: true with the value in `value`, or false, `value`
+/// untouched, where there is none.
+///
+/// # Safety
+///
+/// A non-null `value` points to a writable `int64_t`.
+unsafe fn give_output(found: Option<i64>, value: *mut i64) -> bool {
+  match found {
+    Some(output) => {
+      if !value.is_null() {
+        // SAFETY: the caller's promise.
+        unsafe { value.write(output) };
+      }
+      true
+    }
+    None => false,
+  }
+}
+
+/// Output `output`, 0 to 15, as the scan's program gave it for the row
+/// last read, into `value`. False, with `value` untouched, for an
+/// output the program of the run does not write, before a row is read,
+/// and for an id that names no scan.
+///
+/// # Safety
+///
+/// `conn` is a connection handle not yet freed; a non-null `value`
+/// points to a writable `int64_t`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_apid_scan_output(
+  conn: *mut IcApidConnection,
+  scan: IcScanId,
+  output: u32,
+  value: *mut i64,
+) -> bool {
+  // SAFETY: the caller's promise.
+  let found =
+    unsafe { on_conn(conn, |c| c.scan_output(ScanId::from_u64(scan), output)) };
+  // SAFETY: the caller's promise.
+  unsafe { give_output(found.unwrap_or(None), value) }
 }
 
 /// Free a scan that is not running.
@@ -5635,6 +5766,38 @@ pub unsafe extern "C" fn ic_request_set_abort_option(
   }
 }
 
+/// RonDB: whether operation `op`, a write, runs its program on a row
+/// it inserts too (not 0), filled with its columns' defaults first, or
+/// only where the row is there (0, the default). Only for a write whose
+/// shape has a program: any other fails as it runs, with
+/// `IC_ERROR_NOT_SUPPORTED`.
+///
+/// Errors: `IC_ERROR_NO_SUCH_FIELD` for an `op` the request does not
+/// have.
+///
+/// # Safety
+///
+/// `request` is a request handle not yet freed, not being run.
+#[no_mangle]
+pub unsafe extern "C" fn ic_request_set_program_on_insert(
+  request: *mut IcRequest,
+  op: u32,
+  on_insert: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  let r = match unsafe { request_of(request) } {
+    Some(r) => r,
+    None => return err::IC_ERROR_NULL_POINTER,
+  };
+  match r.ops_mut().get_mut(op as usize) {
+    Some(found) => {
+      found.set_program_on_insert(on_insert != 0);
+      0
+    }
+    None => err::IC_ERROR_NO_SUCH_FIELD,
+  }
+}
+
 /// Where the request's transaction starts: the hint's node or
 /// partition, or with NULL, the default, by the first operation's key.
 /// A partition is of the first operation's table, or of its index's own
@@ -6503,6 +6666,30 @@ pub unsafe extern "C" fn ic_scan_reader_range_no(
   }
 }
 
+/// Output `output`, 0 to 15, as the reader's shape's program gave it
+/// for the row last read, into `value`. False, with `value` untouched,
+/// for an output the program does not write, before a row of the run
+/// is read, and for a null reader.
+///
+/// # Safety
+///
+/// A non-null `reader` is a reader handle not yet freed; a non-null
+/// `value` points to a writable `int64_t`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_scan_reader_output(
+  reader: *const IcScanReader,
+  output: u32,
+  value: *mut i64,
+) -> bool {
+  // SAFETY: the caller's promise.
+  let found = match unsafe { (reader as *const ScanReader).as_ref() } {
+    Some(r) => r.output(output),
+    None => None,
+  };
+  // SAFETY: the caller's promise.
+  unsafe { give_output(found, value) }
+}
+
 /// Rows read in the reader's run so far; 0 for a null reader.
 ///
 /// # Safety
@@ -6605,6 +6792,17 @@ unsafe fn program_of<'a>(
   unsafe { (program as *const Arc<Program>).as_ref() }
 }
 
+/// The width an `IC_MEMORY_*` names.
+fn width_from_c(width: u32) -> Option<MemoryWidth> {
+  match width {
+    IC_MEMORY_U8 => Some(MemoryWidth::U8),
+    IC_MEMORY_U16 => Some(MemoryWidth::U16),
+    IC_MEMORY_U32 => Some(MemoryWidth::U32),
+    IC_MEMORY_I64 => Some(MemoryWidth::I64),
+    _ => None,
+  }
+}
+
 fn cmp_from_c(value: u32) -> Option<Cmp> {
   match value {
     IC_CMP_EQ => Some(Cmp::Eq),
@@ -6613,6 +6811,16 @@ fn cmp_from_c(value: u32) -> Option<Cmp> {
     IC_CMP_LE => Some(Cmp::Le),
     IC_CMP_GT => Some(Cmp::Gt),
     IC_CMP_GE => Some(Cmp::Ge),
+    _ => None,
+  }
+}
+
+fn bit_test_from_c(value: u32) -> Option<BitTest> {
+  match value {
+    IC_BITS_ALL_SET => Some(BitTest::AllSet),
+    IC_BITS_NOT_ALL_SET => Some(BitTest::NotAllSet),
+    IC_BITS_NONE_SET => Some(BitTest::NoneSet),
+    IC_BITS_ANY_SET => Some(BitTest::AnySet),
     _ => None,
   }
 }
@@ -6797,6 +7005,158 @@ pub unsafe extern "C" fn ic_program_subtract(
   unsafe { on_builder(builder, |pb| pb.subtract(a, b).as_u32()) }
 }
 
+/// `a × b`, NULL if either is. A product that does not fit 64 bits
+/// fails the operation (`IC_NDB_ERROR_PROGRAM_OVERFLOW`).
+///
+/// # Safety
+///
+/// As `ic_program_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_multiply(
+  builder: *mut IcProgramBuilder,
+  a: IcProgramValue,
+  b: IcProgramValue,
+) -> IcProgramValue {
+  let (a, b) = (Value::from_u32(a), Value::from_u32(b));
+  // SAFETY: the caller's promise.
+  unsafe { on_builder(builder, |pb| pb.multiply(a, b).as_u32()) }
+}
+
+/// `a ÷ b`, what is over dropped, NULL if either is. A divisor of 0
+/// fails the finish where it is an integer (`IC_ERROR_BAD_PROGRAM`),
+/// and the operation where it is a value
+/// (`IC_NDB_ERROR_PROGRAM_DIVISOR`).
+///
+/// # Safety
+///
+/// As `ic_program_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_divide(
+  builder: *mut IcProgramBuilder,
+  a: IcProgramValue,
+  b: IcProgramValue,
+) -> IcProgramValue {
+  let (a, b) = (Value::from_u32(a), Value::from_u32(b));
+  // SAFETY: the caller's promise.
+  unsafe { on_builder(builder, |pb| pb.divide(a, b).as_u32()) }
+}
+
+/// What is over of `a ÷ b`, with `a`'s sign, NULL if either is. A
+/// divisor of 0 fails as `ic_program_divide`'s does.
+///
+/// # Safety
+///
+/// As `ic_program_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_remainder(
+  builder: *mut IcProgramBuilder,
+  a: IcProgramValue,
+  b: IcProgramValue,
+) -> IcProgramValue {
+  let (a, b) = (Value::from_u32(a), Value::from_u32(b));
+  // SAFETY: the caller's promise.
+  unsafe { on_builder(builder, |pb| pb.remainder(a, b).as_u32()) }
+}
+
+/// `a AND b`, bit by bit, NULL if either is.
+///
+/// # Safety
+///
+/// As `ic_program_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_bit_and(
+  builder: *mut IcProgramBuilder,
+  a: IcProgramValue,
+  b: IcProgramValue,
+) -> IcProgramValue {
+  let (a, b) = (Value::from_u32(a), Value::from_u32(b));
+  // SAFETY: the caller's promise.
+  unsafe { on_builder(builder, |pb| pb.bit_and(a, b).as_u32()) }
+}
+
+/// `a OR b`, bit by bit, NULL if either is.
+///
+/// # Safety
+///
+/// As `ic_program_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_bit_or(
+  builder: *mut IcProgramBuilder,
+  a: IcProgramValue,
+  b: IcProgramValue,
+) -> IcProgramValue {
+  let (a, b) = (Value::from_u32(a), Value::from_u32(b));
+  // SAFETY: the caller's promise.
+  unsafe { on_builder(builder, |pb| pb.bit_or(a, b).as_u32()) }
+}
+
+/// `a XOR b`, bit by bit, NULL if either is.
+///
+/// # Safety
+///
+/// As `ic_program_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_bit_xor(
+  builder: *mut IcProgramBuilder,
+  a: IcProgramValue,
+  b: IcProgramValue,
+) -> IcProgramValue {
+  let (a, b) = (Value::from_u32(a), Value::from_u32(b));
+  // SAFETY: the caller's promise.
+  unsafe { on_builder(builder, |pb| pb.bit_xor(a, b).as_u32()) }
+}
+
+/// `a` shifted left by `count` bits, 0 to 63, NULL if either is. An
+/// integer beyond fails the finish (`IC_ERROR_BAD_PROGRAM`), a value
+/// beyond the operation (`IC_NDB_ERROR_PROGRAM_SHIFT`).
+///
+/// # Safety
+///
+/// As `ic_program_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_shift_left(
+  builder: *mut IcProgramBuilder,
+  a: IcProgramValue,
+  count: IcProgramValue,
+) -> IcProgramValue {
+  let (a, b) = (Value::from_u32(a), Value::from_u32(count));
+  // SAFETY: the caller's promise.
+  unsafe { on_builder(builder, |pb| pb.shift_left(a, b).as_u32()) }
+}
+
+/// `a` shifted right by `count` bits, 0 to 63, NULL if either is. A
+/// signed value keeps its sign; one of an unsigned column is filled with
+/// zeros.
+///
+/// # Safety
+///
+/// As `ic_program_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_shift_right(
+  builder: *mut IcProgramBuilder,
+  a: IcProgramValue,
+  count: IcProgramValue,
+) -> IcProgramValue {
+  let (a, b) = (Value::from_u32(a), Value::from_u32(count));
+  // SAFETY: the caller's promise.
+  unsafe { on_builder(builder, |pb| pb.shift_right(a, b).as_u32()) }
+}
+
+/// `a` with every bit inverted, NULL if it is.
+///
+/// # Safety
+///
+/// As `ic_program_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_bit_not(
+  builder: *mut IcProgramBuilder,
+  a: IcProgramValue,
+) -> IcProgramValue {
+  let a = Value::from_u32(a);
+  // SAFETY: the caller's promise.
+  unsafe { on_builder(builder, |pb| pb.bit_not(a).as_u32()) }
+}
+
 /// `a` compared with `b` as `cmp`, one of the `IC_CMP_*` values, says;
 /// unknown if either is NULL. `IC_PROGRAM_NONE` for another `cmp`.
 ///
@@ -6817,6 +7177,100 @@ pub unsafe extern "C" fn ic_program_compare(
   let (a, b) = (Value::from_u32(a), Value::from_u32(b));
   // SAFETY: the caller's promise.
   unsafe { on_builder(builder, |pb| pb.compare(cmp, a, b).as_u32()) }
+}
+
+/// What `test`, one of the `IC_BITS_*` values, says of the bits of
+/// `a`, a BIT column, against `mask`, an `ic_program_constant` of that
+/// column or of one of its type; unknown if the column or the mask is
+/// NULL. A value that is no BIT column and a mask that is no such
+/// constant fail the finish. `IC_PROGRAM_NONE` for another `test`.
+///
+/// # Safety
+///
+/// As `ic_program_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_bit_test(
+  builder: *mut IcProgramBuilder,
+  test: u32,
+  a: IcProgramValue,
+  mask: IcProgramValue,
+) -> IcProgramCond {
+  let test = match bit_test_from_c(test) {
+    Some(test) => test,
+    None => return IC_PROGRAM_NONE,
+  };
+  let (a, mask) = (Value::from_u32(a), Value::from_u32(mask));
+  // SAFETY: the caller's promise.
+  unsafe { on_builder(builder, |pb| pb.bit_test(test, a, mask).as_u32()) }
+}
+
+/// True if `a`, a column of characters or of bytes, matches the
+/// `len` bytes of `pattern` as SQL's LIKE has it; unknown if the column
+/// is NULL. In the pattern `%` stands for any characters, `_` for one,
+/// and `\` before either, or before itself, for that character. The
+/// pattern is in the column's character set, is copied, and is not
+/// empty: an empty one, a value that is no column and a column of
+/// another kind fail the finish. `IC_PROGRAM_NONE` for a null `pattern`.
+///
+/// # Safety
+///
+/// As `ic_program_column`; `pattern` is null or points to `len`
+/// readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_like(
+  builder: *mut IcProgramBuilder,
+  a: IcProgramValue,
+  pattern: *const u8,
+  len: usize,
+) -> IcProgramCond {
+  if pattern.is_null() {
+    return IC_PROGRAM_NONE;
+  }
+  let a = Value::from_u32(a);
+  // SAFETY: the caller's promise.
+  let pattern = unsafe { std::slice::from_raw_parts(pattern, len) };
+  // SAFETY: the caller's promise.
+  unsafe { on_builder(builder, |pb| pb.like(a, pattern).as_u32()) }
+}
+
+/// True if `a` does not match `pattern`; unknown if the column is NULL.
+/// As `ic_program_like` otherwise.
+///
+/// # Safety
+///
+/// As `ic_program_like`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_not_like(
+  builder: *mut IcProgramBuilder,
+  a: IcProgramValue,
+  pattern: *const u8,
+  len: usize,
+) -> IcProgramCond {
+  if pattern.is_null() {
+    return IC_PROGRAM_NONE;
+  }
+  let a = Value::from_u32(a);
+  // SAFETY: the caller's promise.
+  let pattern = unsafe { std::slice::from_raw_parts(pattern, len) };
+  // SAFETY: the caller's promise.
+  unsafe { on_builder(builder, |pb| pb.not_like(a, pattern).as_u32()) }
+}
+
+/// True if the program runs on a row its operation inserts: only for a
+/// write that asks for its program there (`program_on_insert` of
+/// `IC_WRITE_KEY_ARGS`, `ic_request_set_program_on_insert`), and never
+/// unknown. Such a row has its columns' defaults, NULL where there is
+/// none, and the write's values only after the program.
+///
+/// # Safety
+///
+/// As `ic_program_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_inserts(
+  builder: *mut IcProgramBuilder,
+) -> IcProgramCond {
+  // SAFETY: the caller's promise.
+  unsafe { on_builder(builder, |pb| pb.inserts().as_u32()) }
 }
 
 /// True if `a` is NULL.
@@ -6898,8 +7352,9 @@ pub unsafe extern "C" fn ic_program_not(
 
 /// Column `column` = `value`, once the program's condition has passed:
 /// a constant of any type, or for an integer column of 32 or 64 bits a
-/// value worked out in registers. A column is assigned once; a program
-/// that assigns runs only on an update. What is wrong comes back from
+/// value worked out in registers. A column is assigned once, or by
+/// `ic_program_assign_if` alone; a program that assigns runs only on an
+/// update or a write. What is wrong comes back from
 /// the finish.
 ///
 /// # Safety
@@ -6918,6 +7373,34 @@ pub unsafe extern "C" fn ic_program_assign(
   };
   guarded(|| {
     b.assign(column, Value::from_u32(value));
+    0
+  })
+}
+
+/// Output `output`, 0 to 15, = `value`, once the program's condition
+/// has passed and before its assignments, so that a column read for it
+/// is as the row had it. The operation reads it back
+/// (`ic_apid_query_output`, `ic_apid_scan_output`). The value must not
+/// be NULL: a NULL fails the program
+/// (`IC_NDB_ERROR_PROGRAM_NULL_REGISTER`). An output is given once;
+/// what is wrong comes back from the finish (`IC_ERROR_BAD_PROGRAM`).
+///
+/// # Safety
+///
+/// As `ic_program_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_output(
+  builder: *mut IcProgramBuilder,
+  output: u32,
+  value: IcProgramValue,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  let b = match unsafe { builder_of(builder) } {
+    Some(b) => b,
+    None => return err::IC_ERROR_NULL_POINTER,
+  };
+  guarded(|| {
+    b.output(output, Value::from_u32(value));
     0
   })
 }
@@ -6945,6 +7428,94 @@ pub unsafe extern "C" fn ic_program_assign_if(
   })
 }
 
+/// A check: unless `cond` is true the program refuses the row with
+/// `code`, a code of the application's own, `IC_NDB_ERROR_OWN_FIRST` to
+/// `IC_NDB_ERROR_OWN_LAST`, so that a failed operation says which check
+/// its row missed. Checks are made in the order given, before the
+/// program's condition and its assignments, and the first the row
+/// misses decides the code; a condition that is unknown, from a NULL,
+/// is missed. The operation fails with the code whatever its abort
+/// option, which alone decides whether its transaction is rolled back.
+/// A program with checks runs on key operations only: a scan refuses it
+/// (`IC_ERROR_NOT_SUPPORTED`). What is wrong, another code among it,
+/// comes back from the finish (`IC_ERROR_BAD_PROGRAM`).
+///
+/// # Safety
+///
+/// As `ic_program_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_refuse_unless(
+  builder: *mut IcProgramBuilder,
+  cond: IcProgramCond,
+  code: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  let b = match unsafe { builder_of(builder) } {
+    Some(b) => b,
+    None => return err::IC_ERROR_NULL_POINTER,
+  };
+  guarded(|| {
+    b.refuse_unless(Cond::from_u32(cond), code);
+    0
+  })
+}
+
+/// A check as `ic_program_refuse_unless` makes one, the other way
+/// round: if `cond` is true the program refuses the row with `code`.
+/// The two differ for a condition that is unknown, from a NULL: such a
+/// row passes this check, where `ic_program_refuse_unless` of the
+/// condition's NOT, unknown too, refuses it.
+///
+/// # Safety
+///
+/// As `ic_program_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_refuse_if(
+  builder: *mut IcProgramBuilder,
+  cond: IcProgramCond,
+  code: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  let b = match unsafe { builder_of(builder) } {
+    Some(b) => b,
+    None => return err::IC_ERROR_NULL_POINTER,
+  };
+  guarded(|| {
+    b.refuse_if(Cond::from_u32(cond), code);
+    0
+  })
+}
+
+/// A scan stops in a fragment after the first row there that passes the
+/// program's condition and has `cond` true: the row is returned and is
+/// its fragment's last. The scan's other fragments go on, each to a
+/// last row of its own, so a scan of a table of several partitions may
+/// return a row from each. A condition that is unknown, from a NULL,
+/// does not stop it. A key operation runs the program as if this were
+/// not said. A program has one such condition: a second comes back from
+/// the finish (`IC_ERROR_BAD_PROGRAM`). A continuous scan does not take
+/// the program (`IC_ERROR_NOT_SUPPORTED`): RonDB 26.10 aborts the data
+/// node on it.
+///
+/// # Safety
+///
+/// As `ic_program_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_stop_after(
+  builder: *mut IcProgramBuilder,
+  cond: IcProgramCond,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  let b = match unsafe { builder_of(builder) } {
+    Some(b) => b,
+    None => return err::IC_ERROR_NULL_POINTER,
+  };
+  guarded(|| {
+    b.stop_after(Cond::from_u32(cond));
+    0
+  })
+}
+
 /// The program's handle, made from a compiled program.
 fn program_out(made: Arc<Program>, program: *mut *mut IcProgram) -> i32 {
   let handle = Box::into_raw(Box::new(made)) as *mut IcProgram;
@@ -6964,8 +7535,9 @@ fn program_out(made: Arc<Program>, program: *mut *mut IcProgram) -> i32 {
 /// string or other non-integer worked out in registers;
 /// `IC_ERROR_CONDITION_TOO_COMPLEX` for more than eight registers at
 /// once, or a program too long; `IC_ERROR_FIELD_ALREADY_DEFINED` for a
-/// column assigned twice. The program is the caller's, freed with
-/// `ic_program_free`; any thread may use it.
+/// column assigned twice, unless under a condition each time. The
+/// program is the caller's, freed with `ic_program_free`; any thread
+/// may use it.
 ///
 /// # Safety
 ///
@@ -7016,6 +7588,1338 @@ pub unsafe extern "C" fn ic_program_builder_finish_no_condition(
   })
 }
 
+// ---- Programs written an instruction at a time ----
+
+/// The instruction builder behind a handle.
+///
+/// # Safety
+///
+/// A non-null `builder` is an instruction builder handle not yet freed,
+/// used by one thread at a time.
+unsafe fn instructions_of<'a>(
+  builder: *mut IcInstructionBuilder,
+) -> Option<&'a mut InstructionBuilder> {
+  // SAFETY: the caller's promise.
+  unsafe { (builder as *mut InstructionBuilder).as_mut() }
+}
+
+/// Run `f` on the instruction builder a handle names: 0, or
+/// `IC_ERROR_NULL_POINTER` for a null builder.
+///
+/// # Safety
+///
+/// As [`instructions_of`].
+unsafe fn on_instructions<F: FnOnce(&mut InstructionBuilder)>(
+  builder: *mut IcInstructionBuilder,
+  f: F,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  let found = match unsafe { instructions_of(builder) } {
+    Some(found) => found,
+    None => return err::IC_ERROR_NULL_POINTER,
+  };
+  guarded(|| {
+    f(found);
+    0
+  })
+}
+
+/// A builder of a program over a table, written an instruction at a
+/// time (chapter 04, "Instructions"): what goes into which of the
+/// `IC_PROGRAM_REGISTERS` registers, where the labels stand, and which
+/// instruction jumps to which, forwards or backwards. It is for what a
+/// condition and its assignments cannot say, a loop first of all; an
+/// `IC_PROGRAM_BUILDER` is told what must hold and lays the
+/// instructions out itself. `ic_instructions_finish` gives the program,
+/// an `IC_PROGRAM` as the other builder's, run the same way.
+///
+/// A register holds an integer of 64 bits or NULL, and nothing a
+/// program can count on before it puts something there. A comparison
+/// of a NULL register fails the program
+/// (`IC_NDB_ERROR_PROGRAM_NULL_REGISTER`). The data node ends a program
+/// that runs too long on a row (`IC_NDB_ERROR_PROGRAM_TOO_LONG`), so a
+/// loop that does not end fails its operation, or ends its scan.
+///
+/// What is wrong, a register beyond the eighth, a column the table
+/// lacks, a label that is not the builder's, is kept as the builder's
+/// error, which the finish gives; each function returns 0 unless its
+/// builder is null (`IC_ERROR_NULL_POINTER`).
+///
+/// The builder is the caller's, freed with `ic_instructions_free`; one
+/// thread uses it at a time.
+///
+/// # Safety
+///
+/// `def` is a table handle not yet freed; `builder` points to writable
+/// storage for a pointer.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_create(
+  def: *const IcTableDef,
+  builder: *mut *mut IcInstructionBuilder,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  let table = match unsafe { table_of(def) } {
+    Some(table) => table,
+    None => return err::IC_ERROR_NULL_POINTER,
+  };
+  if builder.is_null() {
+    return err::IC_ERROR_NULL_POINTER;
+  }
+  guarded(|| {
+    let made = InstructionBuilder::new(&table.def);
+    let handle = Box::into_raw(Box::new(made)) as *mut IcInstructionBuilder;
+    // SAFETY: checked non-null above; the caller's promise.
+    unsafe { builder.write(handle) };
+    0
+  })
+}
+
+/// Free an instruction builder handle. The programs it finished stay.
+///
+/// # Safety
+///
+/// A non-null `builder` is an instruction builder handle not yet freed,
+/// freed here.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_free(
+  builder: *mut IcInstructionBuilder,
+) {
+  if builder.is_null() {
+    return;
+  }
+  // SAFETY: the caller's promise; the handle is the box made for it.
+  let owned = unsafe { Box::from_raw(builder as *mut InstructionBuilder) };
+  let _ = guarded(move || {
+    drop(owned);
+    0
+  });
+}
+
+/// A new label, to be placed once and jumped to from anywhere, before
+/// or after it is placed; `IC_PROGRAM_NONE` for a null builder. It is
+/// this builder's alone, and another builder refuses it
+/// (`IC_ERROR_BAD_PROGRAM`) by the mark in its upper 16 bits; the
+/// marks go round, so a builder made 65,534 builders after this one
+/// cannot tell it from its own.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_label(
+  builder: *mut IcInstructionBuilder,
+) -> IcProgramLabel {
+  // SAFETY: the caller's promise.
+  let b = match unsafe { instructions_of(builder) } {
+    Some(b) => b,
+    None => return IC_PROGRAM_NONE,
+  };
+  catch_unwind(AssertUnwindSafe(|| b.label().as_u32()))
+    .unwrap_or(IC_PROGRAM_NONE)
+}
+
+/// Place `label` before the next instruction.
+///
+/// # Safety
+///
+/// A non-null `builder` is an instruction builder handle not yet freed,
+/// used by this thread alone.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_place(
+  builder: *mut IcInstructionBuilder,
+  label: IcProgramLabel,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |b| b.place(Label::from_u32(label))) }
+}
+
+/// R`reg` = the row's value of `column`, an integer column; NULL if
+/// the column is.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_read_column(
+  builder: *mut IcInstructionBuilder,
+  reg: u32,
+  column: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |b| b.read_column(reg, column)) }
+}
+
+/// `column` = R`reg`, cut to the column's size; NULL if the register
+/// is. An integer column of 32 or 64 bits; a program that writes runs
+/// only on an update.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_write_column(
+  builder: *mut IcInstructionBuilder,
+  column: u32,
+  reg: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |b| b.write_column(column, reg)) }
+}
+
+/// R`reg` = NULL.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_set_null(
+  builder: *mut IcInstructionBuilder,
+  reg: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |b| b.set_null(reg)) }
+}
+
+/// R`reg` = `value`.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_set_integer(
+  builder: *mut IcInstructionBuilder,
+  reg: u32,
+  value: i64,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |b| b.set_integer(reg, value)) }
+}
+
+/// R`reg` = input `input`, 0 to 15, which each operation sets.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_read_input(
+  builder: *mut IcInstructionBuilder,
+  reg: u32,
+  input: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |b| b.read_input(reg, input)) }
+}
+
+/// R`reg` = the type of the operation the program runs for, never
+/// NULL: `IC_OP_TYPE_INSERT` for a write whose row is new, which the
+/// program sees only where the write asks for it (`program_on_insert`
+/// of `IC_WRITE_KEY_ARGS`, `ic_request_set_program_on_insert`), and
+/// `IC_OP_TYPE_UPDATE` for a write or an update whose row was there.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_load_op_type(
+  builder: *mut IcInstructionBuilder,
+  reg: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |b| b.load_op_type(reg)) }
+}
+
+/// Output `output`, 0 to 15, = R`reg`, which must hold a value: a NULL
+/// fails the program (`IC_NDB_ERROR_PROGRAM_NULL_REGISTER`). The
+/// operation reads back every output the program has an instruction
+/// for (`ic_apid_query_output`, `ic_apid_scan_output`), so each must be
+/// written on every way through it that accepts: one left unwritten
+/// fails the operation (`IC_NDB_ERROR_PROGRAM_OUTPUT`).
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_write_output(
+  builder: *mut IcInstructionBuilder,
+  output: u32,
+  reg: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |b| b.write_output(output, reg)) }
+}
+
+/// R`dest` = R`a` + R`b`; NULL if either is.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_add(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  a: u32,
+  b: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.add(dest, a, b)) }
+}
+
+/// R`dest` = R`a` - R`b`; NULL if either is.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_subtract(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  a: u32,
+  b: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.subtract(dest, a, b)) }
+}
+
+/// R`dest` = R`src` + `value`, in one instruction; NULL if R`src` is.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_add_integer(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  src: u32,
+  value: u16,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |b| b.add_integer(dest, src, value)) }
+}
+
+/// R`dest` = R`src` - `value`, in one instruction; NULL if R`src` is.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_subtract_integer(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  src: u32,
+  value: u16,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |b| b.subtract_integer(dest, src, value)) }
+}
+
+/// R`dest` = R`a` × R`b`; NULL if either is. A product that does not
+/// fit 64 bits fails the program (`IC_NDB_ERROR_PROGRAM_OVERFLOW`).
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_multiply(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  a: u32,
+  b: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.multiply(dest, a, b)) }
+}
+
+/// R`dest` = R`src` × `value`, in one instruction; NULL if R`src` is.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_multiply_integer(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  src: u32,
+  value: u16,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.multiply_integer(dest, src, value)) }
+}
+
+/// R`dest` = R`a` ÷ R`b`, what is over dropped; NULL if either is. A
+/// divisor of 0 fails the program (`IC_NDB_ERROR_PROGRAM_DIVISOR`).
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_divide(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  a: u32,
+  b: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.divide(dest, a, b)) }
+}
+
+/// R`dest` = R`src` ÷ `value`, in one instruction; NULL if R`src` is.
+/// A `value` of 0 fails the finish (`IC_ERROR_BAD_PROGRAM`).
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_divide_integer(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  src: u32,
+  value: u16,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.divide_integer(dest, src, value)) }
+}
+
+/// R`dest` = what is over of R`a` ÷ R`b`, with R`a`'s sign; NULL if
+/// either is. A divisor of 0 fails the program
+/// (`IC_NDB_ERROR_PROGRAM_DIVISOR`).
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_remainder(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  a: u32,
+  b: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.remainder(dest, a, b)) }
+}
+
+/// R`dest` = what is over of R`src` ÷ `value`, in one instruction;
+/// NULL if R`src` is. A `value` of 0 fails the finish
+/// (`IC_ERROR_BAD_PROGRAM`).
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_remainder_integer(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  src: u32,
+  value: u16,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.remainder_integer(dest, src, value)) }
+}
+
+/// R`dest` = R`a` AND R`b`, bit by bit; NULL if either is.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_bit_and(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  a: u32,
+  b: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.bit_and(dest, a, b)) }
+}
+
+/// R`dest` = R`src` AND `value`, bit by bit, in one instruction; NULL
+/// if R`src` is.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_bit_and_integer(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  src: u32,
+  value: u16,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.bit_and_integer(dest, src, value)) }
+}
+
+/// R`dest` = R`a` OR R`b`, bit by bit; NULL if either is.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_bit_or(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  a: u32,
+  b: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.bit_or(dest, a, b)) }
+}
+
+/// R`dest` = R`src` OR `value`, bit by bit, in one instruction; NULL
+/// if R`src` is.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_bit_or_integer(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  src: u32,
+  value: u16,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.bit_or_integer(dest, src, value)) }
+}
+
+/// R`dest` = R`a` XOR R`b`, bit by bit; NULL if either is.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_bit_xor(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  a: u32,
+  b: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.bit_xor(dest, a, b)) }
+}
+
+/// R`dest` = R`src` XOR `value`, bit by bit, in one instruction; NULL
+/// if R`src` is.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_bit_xor_integer(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  src: u32,
+  value: u16,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.bit_xor_integer(dest, src, value)) }
+}
+
+/// R`dest` = R`src` with every bit inverted; NULL if R`src` is.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_bit_not(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  src: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.bit_not(dest, src)) }
+}
+
+/// R`dest` = R`a` shifted left by R`count` bits; NULL if either is. A
+/// count that is not 0 to 63 fails the program
+/// (`IC_NDB_ERROR_PROGRAM_SHIFT`).
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_shift_left(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  a: u32,
+  count: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.shift_left(dest, a, count)) }
+}
+
+/// R`dest` = R`src` shifted left by `count` bits, 0 to 63, in one
+/// instruction; NULL if R`src` is. Another count fails the finish
+/// (`IC_ERROR_BAD_PROGRAM`).
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_shift_left_integer(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  src: u32,
+  count: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |i| i.shift_left_integer(dest, src, count))
+  }
+}
+
+/// R`dest` = R`a` shifted right by R`count` bits; NULL if either is. A
+/// signed value keeps its sign, and one read from an unsigned column is
+/// filled with zeros. A count that is not 0 to 63 fails the program
+/// (`IC_NDB_ERROR_PROGRAM_SHIFT`).
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_shift_right(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  a: u32,
+  count: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.shift_right(dest, a, count)) }
+}
+
+/// R`dest` = R`src` shifted right by `count` bits, 0 to 63, in one
+/// instruction; NULL if R`src` is. Another count fails the finish
+/// (`IC_ERROR_BAD_PROGRAM`).
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_shift_right_integer(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  src: u32,
+  count: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |i| i.shift_right_integer(dest, src, count))
+  }
+}
+
+/// Jump to `to`: forwards, or backwards to a label placed before,
+/// which makes a loop.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_jump(
+  builder: *mut IcInstructionBuilder,
+  to: IcProgramLabel,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |b| b.jump(Label::from_u32(to))) }
+}
+
+/// Jump to `to` if R`reg` is NULL, else go on.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_jump_if_null(
+  builder: *mut IcInstructionBuilder,
+  reg: u32,
+  to: IcProgramLabel,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |b| b.jump_if_null(reg, Label::from_u32(to)))
+  }
+}
+
+/// Jump to `to` if `column`, of any type, compares as `cmp` says, an
+/// `IC_CMP_*`, with its value in `row`, a row of `len` bytes laid out
+/// by `rec`, a record over the builder's table; else go on, as a NULL
+/// column does. The value is copied now, and characters compare by the
+/// column's collation. A NULL in the row fails the finish
+/// (`IC_ERROR_BAD_PROGRAM`): `ic_instructions_jump_if_column_null`
+/// tests for one. `IC_ERROR_NULL_POINTER` for a null `rec`.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`; a non-null `rec` is a record handle not
+/// yet freed; a non-null `row` points to `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_jump_if_column(
+  builder: *mut IcInstructionBuilder,
+  cmp: u32,
+  column: u32,
+  rec: *const IcRecord,
+  row: *const u8,
+  len: usize,
+  to: IcProgramLabel,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  let rec = match unsafe { record_of(rec) } {
+    Some(rec) => rec,
+    None => return err::IC_ERROR_NULL_POINTER,
+  };
+  // SAFETY: the caller's promise.
+  let bytes = unsafe { row_arg(row, len) };
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |i| match cmp_from_c(cmp) {
+      Some(cmp) => {
+        i.jump_if_column(cmp, column, rec, bytes, Label::from_u32(to))
+      }
+      // No register is the ninth: the builder keeps the error.
+      None => i.set_null(IC_PROGRAM_REGISTERS),
+    })
+  }
+}
+
+/// Jump to `to` if the bits of `column`, a BIT column, are against a
+/// mask as `test` says, an `IC_BITS_*`; else go on, as a NULL column
+/// does. The mask is the column's value in `row`, a row of `len` bytes
+/// laid out by `rec`, a record over the builder's table, copied now. A
+/// column that is no BIT column and a NULL in the row fail the finish.
+/// `IC_ERROR_NULL_POINTER` for a null `rec`.
+///
+/// # Safety
+///
+/// As `ic_instructions_jump_if_column`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_jump_if_bits(
+  builder: *mut IcInstructionBuilder,
+  test: u32,
+  column: u32,
+  rec: *const IcRecord,
+  row: *const u8,
+  len: usize,
+  to: IcProgramLabel,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  let rec = match unsafe { record_of(rec) } {
+    Some(rec) => rec,
+    None => return err::IC_ERROR_NULL_POINTER,
+  };
+  // SAFETY: the caller's promise.
+  let bytes = unsafe { row_arg(row, len) };
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |i| match bit_test_from_c(test) {
+      Some(test) => {
+        i.jump_if_bits(test, column, rec, bytes, Label::from_u32(to))
+      }
+      // No register is the ninth: the builder keeps the error.
+      None => i.set_null(IC_PROGRAM_REGISTERS),
+    })
+  }
+}
+
+/// Jump to `to` if column `a` compares with column `b` as `cmp` says,
+/// an `IC_CMP_*`, else go on, as it does where either is NULL. The two
+/// are of one type, length, precision, scale and collation, or the
+/// finish fails (`IC_ERROR_NOT_COMPARABLE`).
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_jump_if_columns(
+  builder: *mut IcInstructionBuilder,
+  cmp: u32,
+  a: u32,
+  b: u32,
+  to: IcProgramLabel,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |i| match cmp_from_c(cmp) {
+      Some(cmp) => i.jump_if_columns(cmp, a, b, Label::from_u32(to)),
+      // No register is the ninth: the builder keeps the error.
+      None => i.set_null(IC_PROGRAM_REGISTERS),
+    })
+  }
+}
+
+/// Jump to `to` if `column`, of any type, is NULL, else go on.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_jump_if_column_null(
+  builder: *mut IcInstructionBuilder,
+  column: u32,
+  to: IcProgramLabel,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |b| {
+      b.jump_if_column_null(column, Label::from_u32(to))
+    })
+  }
+}
+
+/// Jump to `to` if `column`, of any type, holds a value, else go on.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_jump_if_column_value(
+  builder: *mut IcInstructionBuilder,
+  column: u32,
+  to: IcProgramLabel,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |b| {
+      b.jump_if_column_value(column, Label::from_u32(to))
+    })
+  }
+}
+
+/// Jump to `to` if `column`, one of characters or of bytes, matches
+/// the `len` bytes of `pattern` as SQL's LIKE has it, else go on; a
+/// NULL column goes on. The pattern is as `ic_program_like`'s: an
+/// empty one and a column of another kind fail the finish.
+/// `IC_ERROR_NULL_POINTER` for a null `pattern`.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`; `pattern` is null or points to `len`
+/// readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_jump_if_like(
+  builder: *mut IcInstructionBuilder,
+  column: u32,
+  pattern: *const u8,
+  len: usize,
+  to: IcProgramLabel,
+) -> i32 {
+  if pattern.is_null() {
+    return err::IC_ERROR_NULL_POINTER;
+  }
+  // SAFETY: the caller's promise.
+  let pattern = unsafe { std::slice::from_raw_parts(pattern, len) };
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |b| {
+      b.jump_if_like(column, pattern, Label::from_u32(to))
+    })
+  }
+}
+
+/// Jump to `to` if `column` does not match `pattern`, else go on; a
+/// NULL column goes on, as one that matches does. As
+/// `ic_instructions_jump_if_like` otherwise.
+///
+/// # Safety
+///
+/// As `ic_instructions_jump_if_like`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_jump_if_not_like(
+  builder: *mut IcInstructionBuilder,
+  column: u32,
+  pattern: *const u8,
+  len: usize,
+  to: IcProgramLabel,
+) -> i32 {
+  if pattern.is_null() {
+    return err::IC_ERROR_NULL_POINTER;
+  }
+  // SAFETY: the caller's promise.
+  let pattern = unsafe { std::slice::from_raw_parts(pattern, len) };
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |b| {
+      b.jump_if_not_like(column, pattern, Label::from_u32(to))
+    })
+  }
+}
+
+/// Jump to `to` if R`reg` holds a value, else go on.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_jump_if_value(
+  builder: *mut IcInstructionBuilder,
+  reg: u32,
+  to: IcProgramLabel,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |b| b.jump_if_value(reg, Label::from_u32(to)))
+  }
+}
+
+/// End: the row passes, and an update's columns are written.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_accept(
+  builder: *mut IcInstructionBuilder,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |b| b.accept()) }
+}
+
+/// End: the row passes and is the last of its fragment, which the scan
+/// reads no further. The scan's other fragments go on, each to a last
+/// row of its own. A key operation takes it as `ic_instructions_accept`.
+/// A continuous scan does not take a program that has one
+/// (`IC_ERROR_NOT_SUPPORTED`): RonDB 26.10 aborts the data node on it.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_accept_last(
+  builder: *mut IcInstructionBuilder,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |b| b.accept_last()) }
+}
+
+/// End: the row is refused as a missed condition is. A scan passes it
+/// over; a key operation fails with `IC_NDB_ERROR_CONDITION` where it
+/// aborts on error and with `IC_NDB_ERROR_NO_SUCH_ROW` where it ignores
+/// errors.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_refuse(
+  builder: *mut IcInstructionBuilder,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |b| b.refuse()) }
+}
+
+/// End: the row is refused with `code`, a code of the application's
+/// own, `IC_NDB_ERROR_OWN_FIRST` to `IC_NDB_ERROR_OWN_LAST`, whatever the
+/// operation's abort option. Key operations only: a scan does not take
+/// a program that has one (`IC_ERROR_NOT_SUPPORTED`).
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_refuse_with(
+  builder: *mut IcInstructionBuilder,
+  code: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |b| b.refuse_with(code)) }
+}
+
+/// Jump to `to` if R`a` compares with R`b` as `cmp` says, an `IC_CMP_*`,
+/// else go on. Both must hold values: a NULL fails the program. Another
+/// `cmp` fails the finish (`IC_ERROR_BAD_PROGRAM`).
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_jump_if(
+  builder: *mut IcInstructionBuilder,
+  cmp: u32,
+  a: u32,
+  b: u32,
+  to: IcProgramLabel,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |i| match cmp_from_c(cmp) {
+      Some(cmp) => i.jump_if(cmp, a, b, Label::from_u32(to)),
+      // No register is the ninth: the builder keeps the error.
+      None => i.set_null(IC_PROGRAM_REGISTERS),
+    })
+  }
+}
+
+/// R`dest` = R`src`, NULL too, and unsigned if it is.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_copy(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  src: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.copy(dest, src)) }
+}
+
+/// Jump to `to` if R`reg` compares with `value`, 0 to 63, as `cmp`
+/// says, an `IC_CMP_*`, in one instruction; else go on. A NULL register
+/// fails the program (`IC_NDB_ERROR_PROGRAM_NULL_REGISTER`). Another
+/// `cmp` and a greater `value` fail the finish (`IC_ERROR_BAD_PROGRAM`).
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_jump_if_integer(
+  builder: *mut IcInstructionBuilder,
+  cmp: u32,
+  reg: u32,
+  value: u32,
+  to: IcProgramLabel,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |i| match cmp_from_c(cmp) {
+      Some(cmp) => i.jump_if_integer(cmp, reg, value, Label::from_u32(to)),
+      // No register is the ninth: the builder keeps the error.
+      None => i.set_null(IC_PROGRAM_REGISTERS),
+    })
+  }
+}
+
+/// `column`, whole, into memory at R`at`, a multiple of 4; R`size` =
+/// its bytes, NULL for a NULL column. The bytes are the column's as the
+/// data node keeps them, its one or two length bytes first where it has
+/// them, and stand 4 bytes after R`at`.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_read_column_to_memory(
+  builder: *mut IcInstructionBuilder,
+  column: u32,
+  at: u32,
+  size: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |i| i.read_column_to_memory(column, at, size))
+  }
+}
+
+/// R`count` bytes of `column`, 1 or more, from its byte R`from` on, into
+/// memory 4 bytes after R`at`; R`size` = the bytes read, NULL for a NULL
+/// column and past the column's end. RonDB 26.10.1 reads a column with
+/// length bytes from its first byte whatever R`from` says.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_read_column_part(
+  builder: *mut IcInstructionBuilder,
+  column: u32,
+  at: u32,
+  from: u32,
+  count: u32,
+  size: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |i| {
+      i.read_column_part(column, at, from, count, size)
+    })
+  }
+}
+
+/// R`dest` = the bytes of memory at `offset`, as `width` says, an
+/// `IC_MEMORY_*`: 1, 2 or 4 bytes give an unsigned value, 8 a signed
+/// one. Another `width` fails the finish (`IC_ERROR_BAD_PROGRAM`).
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_load(
+  builder: *mut IcInstructionBuilder,
+  width: u32,
+  dest: u32,
+  offset: u16,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |i| match width_from_c(width) {
+      Some(width) => i.load(width, dest, offset),
+      // No register is the ninth: the builder keeps the error.
+      None => i.set_null(IC_PROGRAM_REGISTERS),
+    })
+  }
+}
+
+/// R`dest` = the bytes of memory at R`at`, as `ic_instructions_load`.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_load_at(
+  builder: *mut IcInstructionBuilder,
+  width: u32,
+  dest: u32,
+  at: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |i| match width_from_c(width) {
+      Some(width) => i.load_at(width, dest, at),
+      // No register is the ninth: the builder keeps the error.
+      None => i.set_null(IC_PROGRAM_REGISTERS),
+    })
+  }
+}
+
+/// Memory at `offset` = R`src`, as many bytes as `width` says. 1, 2 and
+/// 4 bytes are of an unsigned register and 8 of a signed one: another
+/// kind, and a NULL, fail the program
+/// (`IC_NDB_ERROR_PROGRAM_NULL_REGISTER`).
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_store(
+  builder: *mut IcInstructionBuilder,
+  width: u32,
+  offset: u16,
+  src: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |i| match width_from_c(width) {
+      Some(width) => i.store(width, offset, src),
+      // No register is the ninth: the builder keeps the error.
+      None => i.set_null(IC_PROGRAM_REGISTERS),
+    })
+  }
+}
+
+/// Memory at R`at` = R`src`, as `ic_instructions_store`.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_store_at(
+  builder: *mut IcInstructionBuilder,
+  width: u32,
+  at: u32,
+  src: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |i| match width_from_c(width) {
+      Some(width) => i.store_at(width, at, src),
+      // No register is the ninth: the builder keeps the error.
+      None => i.set_null(IC_PROGRAM_REGISTERS),
+    })
+  }
+}
+
+/// The 8 bytes of memory at `offset` = R`src`, signed or unsigned; a
+/// NULL fails the program.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_store_register(
+  builder: *mut IcInstructionBuilder,
+  offset: u16,
+  src: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.store_register(offset, src)) }
+}
+
+/// R`size` bytes of memory at R`at` = 0.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_zero_memory(
+  builder: *mut IcInstructionBuilder,
+  at: u32,
+  size: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.zero_memory(at, size)) }
+}
+
+/// R`dest` = the two bytes of memory at R`at` as a length, the low one
+/// first.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_load_size(
+  builder: *mut IcInstructionBuilder,
+  dest: u32,
+  at: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.load_size(dest, at)) }
+}
+
+/// The two bytes of memory at R`at` = R`size` as a length, 1 or more
+/// (`IC_NDB_ERROR_PROGRAM_PART` otherwise).
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_store_size(
+  builder: *mut IcInstructionBuilder,
+  at: u32,
+  size: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.store_size(at, size)) }
+}
+
+/// `column` = R`size` bytes of memory, 4 bytes after R`at`, a multiple
+/// of 4: the column's bytes as the data node keeps them, the length
+/// bytes first where it has them. A size of 0 makes the column NULL. On
+/// an update only.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_write_column_from_memory(
+  builder: *mut IcInstructionBuilder,
+  column: u32,
+  at: u32,
+  size: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |i| i.write_column_from_memory(column, at, size))
+  }
+}
+
+/// R`size` bytes of memory, 8 bytes after R`at`, appended to `column`,
+/// one with length bytes: length bytes as the column's and then what is
+/// appended, R`size` counting both. On an update only.
+///
+/// What is appended must fit the column: RonDB 26.10.1 takes an append
+/// that makes the column longer than it may be, and the data node that
+/// next reads the row stops.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_append_column_from_memory(
+  builder: *mut IcInstructionBuilder,
+  column: u32,
+  at: u32,
+  size: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |i| i.append_column_from_memory(column, at, size))
+  }
+}
+
+/// R`size` bytes of memory, 8 bytes after R`at`, with no length bytes
+/// of their own, written into `column` from its byte R`from` on, the
+/// column's length bytes counted in R`from`. One with length bytes, on
+/// an update only.
+///
+/// The column must not be NULL: RonDB 26.10.1 stops its data nodes at
+/// the commit of such a write.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_write_column_part(
+  builder: *mut IcInstructionBuilder,
+  column: u32,
+  at: u32,
+  size: u32,
+  from: u32,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  unsafe {
+    on_instructions(builder, |i| i.write_column_part(column, at, size, from))
+  }
+}
+
+/// `len` bytes at `bytes`, 1 to 32 632, into memory at R`at`; R`size` =
+/// their number. They are copied into the program.
+/// `IC_ERROR_NULL_POINTER` for null `bytes`.
+///
+/// # Safety
+///
+/// As `ic_instructions_place`; `bytes` is null or points to `len`
+/// readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_copy_to_memory(
+  builder: *mut IcInstructionBuilder,
+  at: u32,
+  size: u32,
+  bytes: *const u8,
+  len: usize,
+) -> i32 {
+  if bytes.is_null() {
+    return err::IC_ERROR_NULL_POINTER;
+  }
+  // SAFETY: the caller's promise.
+  let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
+  // SAFETY: the caller's promise.
+  unsafe { on_instructions(builder, |i| i.copy_to_memory(at, size, bytes)) }
+}
+
+/// The program, once every label a jump goes to is placed and the last
+/// instruction is an ending or a jump; its handle is the caller's,
+/// freed with `ic_program_free`. The builder stays and can be freed.
+///
+/// Errors: the builder's first error, `IC_ERROR_BAD_PROGRAM` for a
+/// register, input, label or code that is not one, a label used and
+/// not placed, or a last instruction a row could run past;
+/// `IC_ERROR_NO_SUCH_FIELD` for a column the table lacks;
+/// `IC_ERROR_NOT_SUPPORTED` for a column that is not an integer, or
+/// not one of 32 or 64 bits where it is written;
+/// `IC_ERROR_CONDITION_TOO_COMPLEX` for a program too long.
+///
+/// # Safety
+///
+/// A non-null `builder` is an instruction builder handle not yet freed,
+/// used by this thread alone; `program` points to writable storage for
+/// a pointer.
+#[no_mangle]
+pub unsafe extern "C" fn ic_instructions_finish(
+  builder: *mut IcInstructionBuilder,
+  program: *mut *mut IcProgram,
+) -> i32 {
+  // SAFETY: the caller's promise.
+  let b = match unsafe { instructions_of(builder) } {
+    Some(b) => b,
+    None => return err::IC_ERROR_NULL_POINTER,
+  };
+  if program.is_null() {
+    return err::IC_ERROR_NULL_POINTER;
+  }
+  guarded(|| match b.finish() {
+    Ok(made) => program_out(made, program),
+    Err(e) => e.code,
+  })
+}
+
 /// Free a program handle. The queries, scans and shapes that run it
 /// keep it.
 ///
@@ -7050,6 +8954,37 @@ pub unsafe extern "C" fn ic_program_writes(program: *const IcProgram) -> bool {
   }
 }
 
+/// The outputs the program writes, a bit each, output 0 the lowest; 0
+/// for a null program. An operation reads these back.
+///
+/// # Safety
+///
+/// A non-null `program` is a program handle not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_outputs(program: *const IcProgram) -> u32 {
+  // SAFETY: the caller's promise.
+  match unsafe { program_of(program) } {
+    Some(p) => p.outputs(),
+    None => 0,
+  }
+}
+
+/// True if the program ends a fragment at a row (`ic_program_stop_after`,
+/// `ic_instructions_accept_last`), which a continuous scan does not
+/// take; false for a null program.
+///
+/// # Safety
+///
+/// A non-null `program` is a program handle not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn ic_program_stops(program: *const IcProgram) -> bool {
+  // SAFETY: the caller's promise.
+  match unsafe { program_of(program) } {
+    Some(p) => p.stops(),
+    None => false,
+  }
+}
+
 /// The inputs the program reads, a bit each, input 0 the lowest; 0 for a
 /// null program.
 ///
@@ -7071,7 +9006,9 @@ pub unsafe extern "C" fn ic_program_inputs(program: *const IcProgram) -> u32 {
 /// checked as each is defined (`IC_ERROR_NOT_SUPPORTED`). A row the
 /// program refuses fails the query with `IC_NDB_ERROR_CONDITION` where it
 /// aborts on error, rolling the transaction back, and with
-/// `IC_NDB_ERROR_NO_SUCH_ROW` where it ignores errors.
+/// `IC_NDB_ERROR_NO_SUCH_ROW` where it ignores errors; a row that misses
+/// one of the program's checks fails it with the check's code in both
+/// (`ic_program_refuse_unless`).
 ///
 /// Errors: `IC_ERROR_BAD_PROGRAM` for a program of another table;
 /// `IC_ERROR_TRANSACTION_ACTIVE` while the query is defined or sent;
@@ -7122,6 +9059,34 @@ pub unsafe extern "C" fn ic_apid_query_set_input(
       None => Err(IcError::new(err::IC_ERROR_NO_SUCH_FIELD)),
     })
   }
+}
+
+/// Output `output`, 0 to 15, as the query's program gave it when the
+/// operation last ran, into `value`. False, with `value` untouched,
+/// before the operation has completed, for one that failed or whose
+/// program did not accept, for an output the program does not write,
+/// and for an id that names no query.
+///
+/// # Safety
+///
+/// `conn` is a connection handle not yet freed; a non-null `value`
+/// points to a writable `int64_t`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_apid_query_output(
+  conn: *mut IcApidConnection,
+  query: IcQueryId,
+  output: u32,
+  value: *mut i64,
+) -> bool {
+  // SAFETY: the caller's promise.
+  let found = unsafe {
+    on_conn(conn, |c| match c.query(QueryId::from_u64(query)) {
+      Some(q) => q.output(output),
+      None => None,
+    })
+  };
+  // SAFETY: the caller's promise.
+  unsafe { give_output(found.unwrap_or(None), value) }
 }
 
 /// For an update, read the columns of `rec` after its program, into the
@@ -7189,7 +9154,8 @@ pub unsafe extern "C" fn ic_apid_query_after_row(
 /// a NULL `program`: a row it refuses is passed over at the data node.
 ///
 /// Errors: `IC_ERROR_BAD_PROGRAM` for a program of another table;
-/// `IC_ERROR_NOT_SUPPORTED` for one that assigns; `IC_ERROR_SCAN_ACTIVE`
+/// `IC_ERROR_NOT_SUPPORTED` for one that assigns, or one with checks,
+/// whose codes would end the scan; `IC_ERROR_SCAN_ACTIVE`
 /// while a run is on; `IC_ERROR_NO_SUCH_FIELD` for an id that names no
 /// scan.
 ///
@@ -7242,9 +9208,13 @@ pub unsafe extern "C" fn ic_apid_conn_set_scan_input(
 /// `program`, as `ic_apid_query_set_program` has a query run it. A plain
 /// operation and one with a program are of two shapes.
 ///
+/// A shape through a unique index takes a program too, for its reads,
+/// updates and deletes.
+///
 /// Errors: `IC_ERROR_BAD_PROGRAM` for a program of another table;
-/// `IC_ERROR_NOT_SUPPORTED` for a shape through a unique index. The new
-/// shape is the caller's, freed with `ic_op_shape_free`, as is `shape`.
+/// `IC_ERROR_NOT_SUPPORTED` for a shape whose attribute record names
+/// blob fields. The new shape is the caller's, freed with
+/// `ic_op_shape_free`, as is `shape`.
 ///
 /// # Safety
 ///
@@ -7281,8 +9251,9 @@ pub unsafe extern "C" fn ic_op_shape_with_program(
 /// `ic_request_after_row` gives.
 ///
 /// Errors: `IC_ERROR_KEY_RECORD` for a record over another table;
-/// `IC_ERROR_NOT_SUPPORTED` for a shape through a unique index. The new
-/// shape is the caller's, freed with `ic_op_shape_free`.
+/// `IC_ERROR_NOT_SUPPORTED` for a shape whose attribute record names
+/// blob fields. The new shape is the caller's, freed with
+/// `ic_op_shape_free`.
 ///
 /// # Safety
 ///
@@ -7318,8 +9289,8 @@ pub unsafe extern "C" fn ic_op_shape_reading_after(
 /// a scan.
 ///
 /// Errors: `IC_ERROR_BAD_PROGRAM` for a program of another table;
-/// `IC_ERROR_NOT_SUPPORTED` for one that assigns. The new shape is the
-/// caller's, freed with `ic_scan_shape_free`.
+/// `IC_ERROR_NOT_SUPPORTED` for one that assigns, or one with checks.
+/// The new shape is the caller's, freed with `ic_scan_shape_free`.
 ///
 /// # Safety
 ///
@@ -7407,6 +9378,31 @@ pub unsafe extern "C" fn ic_request_after_row(
     unsafe { len.write(row_len) };
   }
   row
+}
+
+/// Output `output`, 0 to 15, as operation `op`'s program gave it in
+/// the last run, into `value`. False, with `value` untouched, before a
+/// run, for an operation that failed, for an output the program does
+/// not write, and for an `op` the request does not have.
+///
+/// # Safety
+///
+/// As `ic_request_key_row`; a non-null `value` points to a writable
+/// `int64_t`.
+#[no_mangle]
+pub unsafe extern "C" fn ic_request_output(
+  request: *const IcRequest,
+  op: u32,
+  output: u32,
+  value: *mut i64,
+) -> bool {
+  // SAFETY: the caller's promise.
+  let found = match unsafe { op_ref(request, op) } {
+    Some(found) => found.output(output),
+    None => None,
+  };
+  // SAFETY: the caller's promise.
+  unsafe { give_output(found, value) }
 }
 
 /// Set input `input`, 0 to 15, of the reader's shape's program to
@@ -7809,7 +9805,49 @@ mod tests {
     );
     assert!(IcError::new(IC_NDB_ERROR_CONDITION).is_ndb_error());
     assert!(!IcError::new(IC_NDB_ERROR_CONDITION).is_temporary());
+    assert_eq!(
+      IC_NDB_ERROR_OWN_FIRST as u16,
+      ic_signals::interp::IC_REFUSE_OWN_FIRST
+    );
+    assert_eq!(
+      IC_NDB_ERROR_OWN_LAST as u16,
+      ic_signals::interp::IC_REFUSE_OWN_LAST
+    );
+    assert_eq!(
+      IC_NDB_ERROR_OWN_FIRST,
+      ic_port::ndb_err::IC_NDB_ERROR_OWN_FIRST
+    );
+    assert_eq!(
+      IC_NDB_ERROR_OWN_LAST,
+      ic_port::ndb_err::IC_NDB_ERROR_OWN_LAST
+    );
+    assert!(IcError::new(IC_NDB_ERROR_OWN_FIRST).is_ndb_error());
+    assert!(!IcError::new(IC_NDB_ERROR_OWN_LAST).is_temporary());
+    for code in [
+      IC_NDB_ERROR_PROGRAM_NULL_REGISTER,
+      IC_NDB_ERROR_PROGRAM_TOO_LONG,
+      IC_NDB_ERROR_PROGRAM_SHIFT,
+      IC_NDB_ERROR_PROGRAM_OVERFLOW,
+      IC_NDB_ERROR_PROGRAM_DIVISOR,
+      IC_NDB_ERROR_PROGRAM_PLACE,
+      IC_NDB_ERROR_PROGRAM_PART,
+      IC_NDB_ERROR_PROGRAM_FIXED,
+      IC_NDB_ERROR_PROGRAM_TOO_BIG,
+      IC_NDB_ERROR_PROGRAM_NOTHING,
+      IC_NDB_ERROR_PROGRAM_BYTES,
+    ] {
+      assert!(ic_port::ndb_err::is_known(code), "{}", code);
+      assert!(IcError::new(code).is_ndb_error());
+      assert!(!IcError::new(code).is_temporary());
+    }
     assert_eq!(IC_PROGRAM_INPUTS, ic_apid::program::IC_PROGRAM_INPUTS);
+    assert_eq!(IC_OP_TYPE_UPDATE, ic_apid::program::IC_OP_TYPE_UPDATE);
+    assert_eq!(IC_OP_TYPE_INSERT, ic_apid::program::IC_OP_TYPE_INSERT);
+    assert_eq!(IC_PROGRAM_MEMORY, ic_apid::instructions::IC_PROGRAM_MEMORY);
+    assert_eq!(
+      IC_PROGRAM_REGISTERS,
+      ic_apid::instructions::IC_PROGRAM_REGISTERS
+    );
     assert_eq!(cmp_from_c(IC_CMP_LE), Some(Cmp::Le));
     assert_eq!(cmp_from_c(6), None);
     let scan_errors: [(i32, i32); 4] = [

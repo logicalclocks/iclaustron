@@ -109,6 +109,24 @@
 | A committed BLOB read | tries the main row read committed only when it is its transaction's only operation; if the value then has parts, it is read again with the locking reads, a new transaction at the data nodes, under the same transaction object (the author). The commit is held back from the first round, so that the retry is always possible; a commit after only that read ends at the client. A committed BLOB read in a transaction with other rows always takes the lock first (the author). A committed read leaves no state at the coordinator once run (chapter 05 §6.10) |
 | A write that finds no row (was Q16) | deletes only the parts the old head tells of, none here, by default: a committing write takes two rounds whether its row was there or not (the author). An insert of the row racing the write, between its head read, which locks no missing row, and its write, may then leave parts past the value's length, never read. A query flag, `set_blob_probe`, has such a write also delete, if there, the part past its new value's last, and the next while one is; its commit then waits for the answer, a round later |
 
+## Decided (2026-12-11)
+
+| Topic | Decision |
+|---|---|
+| An application's refusal codes (was Q18) | (changed on 2026-12-16, below: 6000 to 6999, the library's code 7500.) 6001 to 6999. 6000 stays the library's, for a missed condition, as built in phase 11.5; a program brought over from the reference API renumbers its 6000 |
+| The two memory instructions that stop a data node (was Q23) | offered, as the reference API offers them, with the warning in the user guide: `append_column_from_memory` of more than the column has room for, and `write_column_part` into a NULL column (phase 11.12). The data node is to be fixed in a task of its own |
+| A check in a scan's program (was Q19) | no, as built: a scan refuses a program with checks (`IC_ERROR_NOT_SUPPORTED`), since the data node would end the whole scan on such a code where a row was meant to be passed over. A scan that is to stop at a row has `stop_after` and `accept_last` (phase 11.15), which end a fragment without a code. To be opened if an application wants a scan ended with a code of its own |
+| A check that refuses where its condition is true (was Q20) | `refuse_if(cond, code)` beside `refuse_unless`, and `ic_program_refuse_if` in C: a row whose condition is unknown, from a NULL, passes it |
+| A program that can run past what the data node runs on a row (was Q21) | left to the data node, as built: the finish limits a program's words and terms, not what runs, and the operation fails with 886. With loops no count of the longest path can be made, and a count without them refuses programs whose rows never take it |
+
+## Decided (2026-12-16)
+
+| Topic | Decision |
+|---|---|
+| The names and the shape of the new program API (was Q22) | as built, seen by the reviewer of the pull request that brought it: the `InstructionBuilder` beside the `ProgramBuilder`, registers by number, `label`/`place`/`jump`, and the names of phases 11.5 to 11.12 (`refuse_unless`, `refuse_with`, `bit_and`, `multiply`, `like`, `jump_if_column`, the memory methods and the rest) |
+| The library's codes and the application's | iClaustron's codes are the 7000s, which no error of RonDB's or of MySQL's is in: 7000 to 7499 for what the library raises itself, never 7200 or 7400, which are a data node's reasons to stop; 7500 to 7599 for what it has a data node refuse a row with. The missed condition moves from 6000 to 7500, the first of that block, and 6000 to 6999 is the application's, whole, as the reference has it (chapter 05 §10, chapter 06 11.19) |
+| Programs through a unique index | a read, an update and a delete through a unique index take a program and reads after, as the reference's do (chapter 06, 11.18); a write through an index stays refused, as the reference refuses it. A program may assign an indexed column, which the data node keeps in the index; an update's own value for one stays refused (Q12) |
+
 ## Still open
 
 The recommendation is the default and the plan proceeds on it unless

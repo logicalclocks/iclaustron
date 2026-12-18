@@ -50,6 +50,7 @@ use crate::dict_cache::TableDef;
 use crate::program;
 use crate::program::Program;
 use crate::program::IC_PROGRAM_INPUTS;
+use crate::program::IC_PROGRAM_OUTPUTS;
 use crate::record::Record;
 
 /// A query's id in its connection. A data node names the query by a
@@ -193,6 +194,13 @@ pub struct WriteKeyArgs {
   pub abort_option: AbortOption,
   /// RonDB's batching hint.
   pub batch_hint: BatchHint,
+  /// RonDB: a write's program runs on a row the write inserts too,
+  /// filled with its columns' defaults first; without this only the
+  /// values are written there, and the program is left out. Only for
+  /// a write with a program (`IC_ERROR_NOT_SUPPORTED` otherwise). A
+  /// write whose program always assigns a constant must ask for it:
+  /// such a constant is written with the values, program or none.
+  pub program_on_insert: bool,
   /// Anything, given back with the completed query.
   pub user_ref: usize,
   /// Called when the query completes, in place of the executed list.
@@ -343,6 +351,10 @@ pub struct ApidQuery {
   program: Option<Arc<Program>>,
   /// The inputs it is given.
   inputs: [i64; IC_PROGRAM_INPUTS as usize],
+  /// The outputs its program gave when it last ran, and which of them,
+  /// a bit each.
+  outputs: [i64; IC_PROGRAM_OUTPUTS as usize],
+  outputs_read: u32,
   /// For an update, the columns read after its program, and the row
   /// they come into.
   after_rec: Option<Record>,
@@ -414,6 +426,8 @@ impl ApidQuery {
       result_len: 0,
       program: None,
       inputs: [0; IC_PROGRAM_INPUTS as usize],
+      outputs: [0; IC_PROGRAM_OUTPUTS as usize],
+      outputs_read: 0,
       after_rec: None,
       after_row: Vec::new(),
       blobs,
@@ -458,6 +472,8 @@ impl ApidQuery {
       result_len: 0,
       program: None,
       inputs: [0; IC_PROGRAM_INPUTS as usize],
+      outputs: [0; IC_PROGRAM_OUTPUTS as usize],
+      outputs_read: 0,
       after_rec: None,
       after_row: Vec::new(),
       blobs,
@@ -493,6 +509,8 @@ impl ApidQuery {
       result_len: 0,
       program: None,
       inputs: [0; IC_PROGRAM_INPUTS as usize],
+      outputs: [0; IC_PROGRAM_OUTPUTS as usize],
+      outputs_read: 0,
       after_rec: None,
       after_row: Vec::new(),
       blobs: None,
@@ -613,7 +631,7 @@ impl ApidQuery {
     self.check_idle()?;
     match program {
       Some(program) => {
-        program::check_program(program, &self.table, true)?;
+        program::check_program(program, &self.table, true, false)?;
         self.program = Some(Arc::clone(program));
       }
       None => self.program = None,
@@ -642,6 +660,25 @@ impl ApidQuery {
   /// The inputs the program is given.
   pub fn inputs(&self) -> &[i64; IC_PROGRAM_INPUTS as usize] {
     &self.inputs
+  }
+
+  /// Output `output`, 0 to 15, as the program gave it when the
+  /// operation last ran: none before the operation has completed, for
+  /// one that failed, for one the program did not accept, and for an
+  /// output the program does not write.
+  pub fn output(&self, output: u32) -> Option<i64> {
+    if output >= IC_PROGRAM_OUTPUTS || (self.outputs_read >> output) & 1 == 0 {
+      return None;
+    }
+    Some(self.outputs[output as usize])
+  }
+
+  /// The outputs read when the operation last ran, a bit each, and
+  /// their values.
+  pub(crate) fn outputs_read(
+    &self,
+  ) -> (u32, &[i64; IC_PROGRAM_OUTPUTS as usize]) {
+    (self.outputs_read, &self.outputs)
   }
 
   /// Every input at once, as an executor's operation gives them.
@@ -887,6 +924,7 @@ impl ApidQuery {
     row.clear();
     execution.row = row;
     self.execution = execution;
+    self.outputs_read = 0;
     self.user_ref = user_ref;
     self.callback = callback;
     self.binding = binding;
@@ -945,13 +983,38 @@ impl ApidQuery {
 
   /// A packed row into the row it is for.
   fn unpack(&mut self, words: &[u32]) -> Result<(), IcError> {
+    // A write that inserted its row without running its program read
+    // nothing once it had: no output, and no column after.
+    let flags = &self.execution.flags;
+    if words.is_empty()
+      && flags.interpreted
+      && flags.operation == key_ops::IC_OP_WRITE
+    {
+      return Ok(());
+    }
+    // The outputs of its program come first.
+    let mut words = words;
+    let mut mask: u32 = 0;
+    if self.execution.flags.interpreted {
+      if let Some(program) = &self.program {
+        mask = program.outputs();
+      }
+    }
+    // The outputs are the query's only once the whole row is read.
+    let mut outputs = self.outputs;
+    if mask != 0 {
+      words = crate::program::split_outputs(words, mask, &mut outputs)?;
+    }
     if self.execution.reads_after {
       if let Some(rec) = &self.after_rec {
         crate::row_codec::unpack_row(rec, words, &mut self.after_row)?;
-        return Ok(());
       }
+      // An update or a delete may have read its outputs alone.
+    } else {
+      crate::row_codec::unpack_row(&self.attr_rec, words, &mut self.attr_row)?;
     }
-    crate::row_codec::unpack_row(&self.attr_rec, words, &mut self.attr_row)?;
+    self.outputs = outputs;
+    self.outputs_read = mask;
     Ok(())
   }
 }

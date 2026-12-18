@@ -62,8 +62,9 @@
 //!
 //! **A query that runs a program** goes interpreted, flag bit 15, its
 //! column section in five parts (chapter 05 §9.5): on a read, an update
-//! or a delete by primary key, a program that assigns only on an update,
-//! and reads after the program only on an update. Its refusal says 6000
+//! or a delete, by primary key or through a unique index, and on a
+//! write by primary key, a program that assigns only on an update or a
+//! write, and reads after the program only on those. Its refusal says 7500
 //! where the operation aborts on error and 626 where it ignores errors,
 //! so that a missed condition aborts the transaction only where the
 //! abort option says (§9.4).
@@ -1011,6 +1012,7 @@ impl ApidConnection {
       abort_option,
       batch_safe: args.batch_hint == BatchHint::Safe,
       batch_unsafe: args.batch_hint == BatchHint::Unsafe,
+      program_on_insert: args.program_on_insert,
       ..KeyOpFlags::default()
     };
     self.define(
@@ -1058,6 +1060,12 @@ impl ApidConnection {
     if state == QueryState::Defined || state == QueryState::Sent {
       return Err(IcError::new(err::IC_ERROR_TRANSACTION_ACTIVE));
     }
+    // Only a write with a program can ask for it to run on an insert.
+    if flags.program_on_insert
+      && (flags.operation != key_ops::IC_OP_WRITE || query.program().is_none())
+    {
+      return Err(IcError::new(err::IC_ERROR_NOT_SUPPORTED));
+    }
     // The blobs' parts are rows of another table that the client keeps
     // in step: a delete by primary or unique key deletes them with the
     // row, in rounds (chapter 06, 12.4 and 12.7). As a scanned row taken
@@ -1097,25 +1105,41 @@ impl ApidConnection {
       );
     }
     // A program, or reads after one, makes the operation interpreted:
-    // a read, an update or a delete by primary key, assigning and
-    // reading after only on an update.
-    let reads_after = query.after_record().is_some();
+    // a read, an update, a write or a delete, assigning and reading
+    // after only on an update or a write. Through a unique index it
+    // goes as by primary key (chapter 06, 11.18), but for the write,
+    // which is refused below as any write through an index is. A
+    // write's program runs on a row that is there; on one it inserts,
+    // only where the write asks for that.
+    let mut reads_after = query.after_record().is_some();
     if query.program().is_some() || reads_after {
       let operation = flags.operation;
-      let update = operation == key_ops::IC_OP_UPDATE;
+      let update =
+        operation == key_ops::IC_OP_UPDATE || operation == key_ops::IC_OP_WRITE;
       let runs = operation == key_ops::IC_OP_READ
         || operation == key_ops::IC_OP_READ_EXCLUSIVE
         || operation == key_ops::IC_OP_DELETE
         || update;
       let writes = matches!(query.program(), Some(p) if p.writes());
-      if !runs
-        || query.index().is_some()
-        || takeover.is_some()
-        || ((writes || reads_after) && !update)
+      if !runs || takeover.is_some() || ((writes || reads_after) && !update) {
+        return Err(IcError::new(err::IC_ERROR_NOT_SUPPORTED));
+      }
+      // A constant the program always assigns is written after it, with
+      // the write's values, and so would go into a row the write inserts
+      // even where the program does not run there.
+      let after = matches!(query.program(), Some(p) if !p.updates().is_empty());
+      if operation == key_ops::IC_OP_WRITE && after && !flags.program_on_insert
       {
         return Err(IcError::new(err::IC_ERROR_NOT_SUPPORTED));
       }
       flags.interpreted = true;
+      // An update or a delete whose program has outputs reads them
+      // after it, so a row comes back as for reads after.
+      if let Some(program) = query.program() {
+        if program.outputs() != 0 && !is_read {
+          reads_after = true;
+        }
+      }
     }
     if let Some(index) = query.index() {
       through_index_allows(index, &flags, query.attr_record())?;
@@ -2676,10 +2700,11 @@ pub(crate) fn build_attr_section(
 
 /// An interpreted operation's column section (chapter 05 §9.5): the
 /// inputs its program reads and, for a read, what to read, before the
-/// program; the program, refusing with 6000 where the operation aborts
+/// program; the program, refusing with 7500 where the operation aborts
 /// on error and with 626 where it ignores errors (§9.4); for an update
 /// the program's constants and then the attribute row's values, written
-/// after it; and for an update with reads after, those.
+/// after it, a write's as an update's but with its key columns; and
+/// for an update or a write with reads after, those.
 fn build_interpreted_section(
   query: &ApidQuery,
   flags: &KeyOpFlags,
@@ -2696,28 +2721,42 @@ fn build_interpreted_section(
     program.inputs_into(query.inputs(), section.out());
   }
   if is_read {
+    // A read's columns are read once the program has run, so its
+    // outputs are read here, in front of them.
+    if let Some(program) = program {
+      program.output_reads_into(section.out());
+    }
     row_codec::read_attr_info_append(query.attr_record(), section.out());
   }
   section.end_part();
   match program {
-    Some(program) => program.code_into(refusal, section.out()),
+    Some(program) => program.key_code_into(refusal, section.out()),
     // Reads after an update with no program: one that accepts.
     None => section.out().push(interp::IC_INSN_ACCEPT),
   }
   section.end_part();
-  if flags.operation == key_ops::IC_OP_UPDATE {
+  let write = flags.operation == key_ops::IC_OP_WRITE;
+  if flags.operation == key_ops::IC_OP_UPDATE || write {
     if let Some(program) = program {
       section.out().extend_from_slice(program.updates());
     }
+    // A write's values have its key columns among them, for the row
+    // it may insert.
     row_codec::write_attr_info_append(
       query.attr_record(),
       query.attr_row(),
-      true,
+      !write,
       None,
       section.out(),
     )?;
   }
   section.end_part();
+  if !is_read {
+    // An update's and a delete's outputs, in front of the reads after.
+    if let Some(program) = program {
+      program.output_reads_into(section.out());
+    }
+  }
   if let Some(after) = query.after_record() {
     row_codec::read_attr_info_append(after, section.out());
   }
@@ -2818,6 +2857,81 @@ mod tests {
   }
 
   #[test]
+  fn an_interpreted_write_sends_its_key_with_its_values() {
+    use crate::program::ProgramBuilder;
+    // big = big + input 0; the row sets id, the key, and name.
+    let t = crate::program::test_table();
+    let key_rec = Record::default_for(&t, Some(&[0])).expect("key");
+    let attr_rec = Record::default_for(&t, Some(&[0, 2])).expect("attr");
+    let mut b = ProgramBuilder::new(&t);
+    let big = b.column(4);
+    let n = b.input(0);
+    let sum = b.add(big, n);
+    b.assign(4, sum);
+    let p = b.finish(None).expect("finish");
+    let mut query = ApidQuery::new(&t, &key_rec, &attr_rec).expect("query");
+    query.set_program(Some(&p)).expect("program");
+    query.set_input(0, 512).expect("input");
+    let at = attr_rec.field(0).expect("id").offset() as usize;
+    query.attr_row_mut()[at..at + 4].copy_from_slice(&7u32.to_le_bytes());
+    let at = attr_rec.field(1).expect("name").offset() as usize;
+    query.attr_row_mut()[at..at + 3].copy_from_slice(b"\x02r3");
+    let mut flags = KeyOpFlags {
+      operation: key_ops::IC_OP_WRITE,
+      abort_option: key_ops::IC_ABORT_ON_ERROR,
+      interpreted: true,
+      program_on_insert: true,
+      ..KeyOpFlags::default()
+    };
+    let mut out = vec![99];
+    build_attr_section(&query, &flags, false, &mut out).expect("section");
+    let mut code: Vec<u32> = Vec::new();
+    p.code_into(interp::IC_REFUSE_CONDITION, &mut code);
+    let mut want = vec![4, code.len() as u32, 4, 0, 0];
+    want.extend_from_slice(&[0xffff_0004, 0xffa0_0008, 512, 0]);
+    want.extend_from_slice(&code);
+    // id, which an update leaves out, and name, after the program.
+    want.extend_from_slice(&[0x0000_0004, 7, 0x0002_0003, 0x0033_7202]);
+    assert_eq!(out, want);
+    // The section is the same whether or not the program is to run on
+    // an insert: that is a bit of the request.
+    flags.program_on_insert = false;
+    let mut plain = vec![99];
+    build_attr_section(&query, &flags, false, &mut plain).expect("section");
+    assert_eq!(plain, want);
+    assert_ne!(flags.flags_word() & (1 << 27), 1 << 27);
+    flags.program_on_insert = true;
+    assert_eq!(flags.flags_word() & (1 << 27), 1 << 27);
+  }
+
+  #[test]
+  fn outputs_are_a_querys_only_once_its_whole_row_is_read() {
+    use crate::program::ProgramBuilder;
+    // A program that gives output 0 = val, on a read.
+    let t = crate::program::test_table();
+    let key_rec = Record::default_for(&t, Some(&[0])).expect("key");
+    let attr_rec = Record::default_for(&t, Some(&[1])).expect("attr");
+    let mut b = ProgramBuilder::new(&t);
+    let val = b.column(1);
+    b.output(0, val);
+    let p = b.finish(None).expect("finish");
+    let mut query = ApidQuery::new(&t, &key_rec, &attr_rec).expect("query");
+    query.set_program(Some(&p)).expect("program");
+    query.execution.is_read = true;
+    query.execution.flags.interpreted = true;
+    // The output, then what is no row.
+    query.execution.row = vec![0xffb0_0008, 5, 0, 0xdead_beef];
+    assert!(query.take_row().is_err());
+    assert_eq!(query.output(0), None);
+    // An update that read its output alone has it.
+    query.execution.is_read = false;
+    query.execution.reads_after = true;
+    query.execution.row = vec![0xffb0_0008, 5, 0];
+    query.take_row().expect("the row");
+    assert_eq!(query.output(0), Some(5));
+  }
+
+  #[test]
   fn a_filtered_read_reads_after_its_program_passes() {
     use crate::program::ProgramBuilder;
     let t = crate::program::test_table();
@@ -2838,7 +2952,7 @@ mod tests {
     let mut out: Vec<u32> = Vec::new();
     build_attr_section(&query, &flags, true, &mut out).expect("section");
     // Every column read, the program refusing with 626, nothing after.
-    let mut want = vec![1, p.words().len() as u32, 0, 0, 0, 0xfff0_0007];
+    let mut want = vec![1, p.words().len() as u32, 0, 0, 0, 0xfff0_0008];
     want.extend_from_slice(p.words());
     assert_eq!(out, want);
     assert_eq!(p.words(), [0x0003_0018, 0x0001_0000, 0x12, 0x0272_0013]);

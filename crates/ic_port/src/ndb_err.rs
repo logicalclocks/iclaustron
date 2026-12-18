@@ -494,11 +494,12 @@ const IC_NDB_ERRORS: &[ErrorEntry] = &[
     text: "The blob value is damaged: its head and its parts disagree",
   },
   // Interpreted programs. The data node's own refusals of a program
-  // are the application's error, as NDB classes them; 6000 is ours,
+  // are the application's error, as NDB classes them; 7500 is ours,
   // the code our programs refuse with where a missed condition is to
-  // abort (chapter 05 §9.4).
+  // abort, the first of the block kept for the library's refusals
+  // (chapter 05 §9.4).
   ErrorEntry {
-    code: 6000,
+    code: 7500,
     class: ErrorClass::AppDefined,
     text: "The row did not meet the operation's condition",
   },
@@ -526,6 +527,61 @@ const IC_NDB_ERRORS: &[ErrorEntry] = &[
     code: 879,
     class: ErrorClass::Application,
     text: "The program read or wrote a column the table does not have",
+  },
+  ErrorEntry {
+    code: 886,
+    class: ErrorClass::Application,
+    text: "The program ran too long on a row and was ended",
+  },
+  ErrorEntry {
+    code: 829,
+    class: ErrorClass::Application,
+    text: "The program's bytes are no value of the column, or it is NULL",
+  },
+  ErrorEntry {
+    code: 841,
+    class: ErrorClass::Application,
+    text: "The program appended to a column of a fixed size",
+  },
+  ErrorEntry {
+    code: 842,
+    class: ErrorClass::Application,
+    text: "The program wrote more bytes than the column holds",
+  },
+  ErrorEntry {
+    code: 843,
+    class: ErrorClass::Application,
+    text: "The program appended nothing to a column",
+  },
+  ErrorEntry {
+    code: 844,
+    class: ErrorClass::Application,
+    text: "The program copied more bytes into memory than a row holds",
+  },
+  ErrorEntry {
+    code: 875,
+    class: ErrorClass::Application,
+    text: "The program read or wrote a part of no bytes, or of too many",
+  },
+  ErrorEntry {
+    code: 877,
+    class: ErrorClass::Application,
+    text: "The program named a place that is not in its memory",
+  },
+  ErrorEntry {
+    code: 854,
+    class: ErrorClass::Application,
+    text: "The program worked out a number that does not fit 64 bits",
+  },
+  ErrorEntry {
+    code: 887,
+    class: ErrorClass::Application,
+    text: "The program divided by 0",
+  },
+  ErrorEntry {
+    code: 891,
+    class: ErrorClass::Application,
+    text: "The program shifted by a count of bits that is not 0 to 63",
   },
   ErrorEntry {
     code: 882,
@@ -585,7 +641,30 @@ const IC_NDB_ERRORS: &[ErrorEntry] = &[
   },
 ];
 
+/// The first of the codes a program refuses with that are the
+/// application's own: NDB keeps 6000 to 6999 for programs and defines
+/// none there, and neither do we. Verify: chapter 05 §9.4.
+pub const IC_NDB_ERROR_OWN_FIRST: i32 = 6000;
+/// The last of the application's own codes.
+pub const IC_NDB_ERROR_OWN_LAST: i32 = 6999;
+
+/// What every code of the application's own is: the application knows
+/// what each of its codes means, we only that its program raised it.
+static IC_OWN_ERROR: ErrorEntry = ErrorEntry {
+  code: IC_NDB_ERROR_OWN_FIRST,
+  class: ErrorClass::AppDefined,
+  text: "The program refused the row with a code of the application's own",
+};
+
+/// True for a code of the application's own.
+pub fn is_own(code: i32) -> bool {
+  (IC_NDB_ERROR_OWN_FIRST..=IC_NDB_ERROR_OWN_LAST).contains(&code)
+}
+
 fn find(code: i32) -> Option<&'static ErrorEntry> {
+  if is_own(code) {
+    return Some(&IC_OWN_ERROR);
+  }
   IC_NDB_ERRORS.iter().find(|error| error.code == code)
 }
 
@@ -655,9 +734,28 @@ mod tests {
     // A scan whose reading node shut down is tried again.
     assert_eq!(class_of(270).severity(), ErrorSeverity::Temporary);
     // A row that missed its condition, where that is to abort.
-    assert_eq!(class_of(6000), ErrorClass::AppDefined);
-    assert_eq!(class_of(6000).category(), ErrorCategory::User);
-    assert_eq!(class_of(6000).severity(), ErrorSeverity::Error);
+    assert_eq!(class_of(7500), ErrorClass::AppDefined);
+    assert_eq!(class_of(7500).category(), ErrorCategory::User);
+    assert_eq!(class_of(7500).severity(), ErrorSeverity::Error);
+    assert!(is_known(7500));
+    assert!(!is_own(7500));
+    // A code of the application's own, from its program: known, and
+    // the application's error, for good. The codes beside the range are
+    // not.
+    for code in [6000, 6001, 6999] {
+      assert!(is_known(code), "code {}", code);
+      assert_eq!(class_of(code), ErrorClass::AppDefined);
+      assert_eq!(class_of(code).category(), ErrorCategory::User);
+      assert_eq!(class_of(code).severity(), ErrorSeverity::Error);
+      assert!(text_of(code).is_some());
+    }
+    assert!(!is_own(5999));
+    assert!(!is_known(5999));
+    assert!(!is_known(7000));
+    // The block kept for the library's refusals holds the one there
+    // is.
+    assert!(!is_known(7501));
+    assert!(!is_known(crate::err::IC_LAST_REFUSAL));
     assert_eq!(class_of(4350).category(), ErrorCategory::Internal);
     // A read rate overload is tried again; a fanout table's scan pruned
     // by a hash alone, 2203 too until the kernel gave it 2204, is
